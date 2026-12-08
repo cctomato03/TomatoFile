@@ -118,11 +118,14 @@ dependencies {
 
     implementation("androidx.exifinterface:exifinterface:1.3.7")
 
-    // libVLC provides the software decoders needed by WMV / AVI / RMVB / TS / M2TS and
-    // other containers that Android's platform decoders do not cover.
-    implementation(files("libs/libvlc-all-3.6.5.aar"))
+    // ijkplayer ships its own FFmpeg build, so WMV / AVI / RMVB / TS / M2TS / FLV decode
+    // without going through the platform MediaCodec list. The Java API is packaged in a
+    // separate AAR from the per-ABI native payloads; both are required.
+    implementation(files("libs/ijkplayer-java-0.8.8.aar"))
+    implementation(files("libs/ijkplayer-armv7a-0.8.8.aar"))
+    implementation(files("libs/ijkplayer-arm64-0.8.8.aar"))
+    implementation(files("libs/ijkplayer-x86_64-0.8.8.aar"))
     implementation("androidx.annotation:annotation:1.7.1")
-    implementation("androidx.legacy:legacy-support-v4:1.0.0")
 
     implementation("io.coil-kt:coil-compose:2.7.0")
     implementation("io.coil-kt:coil-gif:2.7.0")

@@ -97,6 +97,37 @@ class SmbFileSystem(private val source: FileSource) : FileSystemClient {
         }
     }
 
+    /**
+     * SMB has no HTTP-style range header, but SMBJ's stream starts at offset 0, so seeking has to
+     * drain the prefix. Video playback issues many small random reads, so this override reads
+     * straight from the requested offset via [com.hierynomus.smbj.share.File.read] instead.
+     */
+    override suspend fun openStream(path: String, position: Long): InputStream =
+        withContext(Dispatchers.IO) {
+            if (position <= 0L) return@withContext openStream(path)
+            mutex.withLock {
+                val share = ensureShare()
+                val smbPath = toSmbPath(path)
+                try {
+                    val file = share.openFile(
+                        smbPath,
+                        EnumSet.of(AccessMask.GENERIC_READ),
+                        null,
+                        SMB2ShareAccess.ALL,
+                        SMB2CreateDisposition.FILE_OPEN,
+                        null
+                    )
+                    SmbRandomAccessStream(file, position)
+                } catch (t: Throwable) {
+                    resetConnection()
+                    throw FileSystemException(
+                        "SMB 文件读取失败：${t.message ?: "请检查共享名与权限"}",
+                        t
+                    )
+                }
+            }
+        }
+
     override suspend fun close() = withContext(Dispatchers.IO) {
         mutex.withLock { resetConnection() }
     }
@@ -164,6 +195,48 @@ class SmbFileSystem(private val source: FileSource) : FileSystemClient {
     ) : FilterInputStream(file.inputStream) {
         override fun close() {
             runCatching { super.close() }
+            runCatching { file.close() }
+        }
+    }
+
+    /**
+     * Random-access view of an SMB file: reads come straight from the requested offset through
+     * [`File.read`], so seeking does not re-send the bytes before the target.
+     */
+    private class SmbRandomAccessStream(
+        private val file: com.hierynomus.smbj.share.File,
+        private var position: Long
+    ) : InputStream() {
+        private var closed = false
+
+        override fun read(): Int {
+            val single = ByteArray(1)
+            return if (read(single, 0, 1) <= 0) -1 else single[0].toInt() and 0xFF
+        }
+
+        override fun read(destination: ByteArray, offset: Int, count: Int): Int {
+            if (closed || count <= 0) return -1
+            val read = try {
+                file.read(destination, position, offset, count)
+            } catch (_: Throwable) {
+                -1
+            }
+            if (read <= 0) return -1
+            position += read
+            return read
+        }
+
+        override fun skip(delta: Long): Long {
+            if (delta <= 0L) return 0L
+            position += delta
+            return delta
+        }
+
+        override fun available(): Int = 0
+
+        override fun close() {
+            if (closed) return
+            closed = true
             runCatching { file.close() }
         }
     }

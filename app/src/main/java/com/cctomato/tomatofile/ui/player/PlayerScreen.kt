@@ -2,7 +2,11 @@ package com.cctomato.tomatofile.ui.player
 
 import android.app.Activity
 import android.content.pm.ActivityInfo
+import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.WindowManager
+import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -53,7 +57,6 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -84,17 +87,16 @@ import com.cctomato.tomatofile.ui.theme.TomatoAccents
 import com.cctomato.tomatofile.ui.tv.tvFocus
 import com.cctomato.tomatofile.util.findActivity
 import kotlinx.coroutines.delay
-import org.videolan.libvlc.util.VLCVideoLayout
 import java.util.Locale
 import kotlin.math.abs
 
 private val SPEEDS = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f, 3f)
 
 @Composable
-fun VlcPlayerScreen(
+fun PlayerScreen(
     onBack: () -> Unit,
     mediaType: String = "auto",
-    viewModel: VlcPlayerViewModel = viewModel()
+    viewModel: PlayerViewModel = viewModel()
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val videoMode = when (mediaType) {
@@ -147,9 +149,7 @@ fun VlcPlayerScreen(
             .background(Color.Black)
             .onSizeChanged { widthPx = it.width.coerceAtLeast(1) }
             .pointerInput(Unit) {
-                detectTapGestures {
-                    controlsVisible = !controlsVisible
-                }
+                detectTapGestures { controlsVisible = !controlsVisible }
             }
             .pointerInput(state.durationMs) {
                 detectHorizontalDragGestures(
@@ -158,9 +158,7 @@ fun VlcPlayerScreen(
                         dragAmount = 0f
                         controlsVisible = true
                     },
-                    onHorizontalDrag = { _, amount ->
-                        dragAmount += amount
-                    },
+                    onHorizontalDrag = { _, amount -> dragAmount += amount },
                     onDragEnd = {
                         if (abs(dragAmount) > 16f && state.durationMs > 0L) {
                             viewModel.seekBy((dragAmount / widthPx * state.durationMs).toLong())
@@ -176,13 +174,8 @@ fun VlcPlayerScreen(
             }
     ) {
         if (videoMode) {
-            AndroidView(
-                factory = { ctx ->
-                    VLCVideoLayout(ctx).also { viewModel.attachVideo(it) }
-                },
-                modifier = Modifier.fillMaxSize(),
-                onRelease = { viewModel.detachVideo(it) }
-            )
+            VideoSurface(state = state, viewModel = viewModel)
+            SubtitleOverlay(state = state)
         } else {
             AudioBackdrop(state)
         }
@@ -190,7 +183,9 @@ fun VlcPlayerScreen(
         if (dragging) {
             val delta = if (state.durationMs > 0) {
                 (dragAmount / widthPx * state.durationMs).toLong()
-            } else 0L
+            } else {
+                0L
+            }
             Box(
                 Modifier
                     .align(Alignment.Center)
@@ -258,32 +253,30 @@ fun VlcPlayerScreen(
                     }
                 }
 
+                val onSeekFinished = {
+                    sliderPosition?.let { viewModel.seekTo(it.toLong()) }
+                    sliderPosition = null
+                }
+                val onSliderPosition: (Float) -> Unit = {
+                    sliderPosition = it
+                    controlsVisible = true
+                }
+
                 if (videoMode) {
                     PlayerBottomBar(
                         state = state,
                         sliderPosition = sliderPosition,
-                        onSliderPosition = {
-                            sliderPosition = it
-                            controlsVisible = true
-                        },
-                        onSeekFinished = {
-                            sliderPosition?.let { viewModel.seekTo(it.toLong()) }
-                            sliderPosition = null
-                        },
+                        onSliderPosition = onSliderPosition,
+                        onSeekFinished = onSeekFinished,
+                        onSubtitle = { showSubtitle = true },
                         modifier = Modifier.align(Alignment.BottomCenter)
                     )
                 } else {
                     AudioBottomBar(
                         state = state,
                         sliderPosition = sliderPosition,
-                        onSliderPosition = {
-                            sliderPosition = it
-                            controlsVisible = true
-                        },
-                        onSeekFinished = {
-                            sliderPosition?.let { viewModel.seekTo(it.toLong()) }
-                            sliderPosition = null
-                        },
+                        onSliderPosition = onSliderPosition,
+                        onSeekFinished = onSeekFinished,
                         onSpeed = { showSpeed = true },
                         onPlaylist = { showPlaylist = true },
                         onLyrics = { showLyrics = true },
@@ -326,6 +319,7 @@ fun VlcPlayerScreen(
             title = "字幕",
             tracks = listOf(TrackOption(-1, "关闭字幕")) + state.subtitleTracks,
             selected = state.selectedSubtitleId,
+            emptyHint = if (state.subtitleLoading) "正在查找字幕…" else "没有找到字幕",
             onDismiss = { showSubtitle = false },
             onSelect = {
                 viewModel.selectSubtitle(it)
@@ -351,8 +345,52 @@ fun VlcPlayerScreen(
     }
 }
 
+/**
+ * ijkplayer renders into a [SurfaceView]. The surface is handed to the view model as soon as it
+ * exists and detached on dispose so a configuration change cannot leave a dangling reference.
+ */
 @Composable
-private fun AudioBackdrop(state: VlcPlayerUiState) {
+private fun VideoSurface(state: PlayerUiState, viewModel: PlayerViewModel) {
+    AndroidView(
+        factory = { ctx ->
+            FrameLayout(ctx).apply {
+                setBackgroundColor(android.graphics.Color.BLACK)
+                val surfaceView = SurfaceView(ctx)
+                addView(
+                    surfaceView,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT
+                    )
+                )
+                var current: Surface? = null
+                surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
+                    override fun surfaceCreated(holder: SurfaceHolder) {
+                        current = holder.surface
+                        current?.let(viewModel::attachSurface)
+                    }
+
+                    override fun surfaceChanged(
+                        holder: SurfaceHolder,
+                        format: Int,
+                        width: Int,
+                        height: Int
+                    ) = Unit
+
+                    override fun surfaceDestroyed(holder: SurfaceHolder) {
+                        viewModel.detachSurface(current)
+                        current = null
+                    }
+                })
+            }
+        },
+        modifier = Modifier.fillMaxSize(),
+        onRelease = { viewModel.detachSurface() }
+    )
+}
+
+@Composable
+private fun AudioBackdrop(state: PlayerUiState) {
     Box(
         Modifier
             .fillMaxSize()
@@ -377,7 +415,10 @@ private fun AudioBackdrop(state: VlcPlayerUiState) {
                     .fillMaxSize()
                     .background(
                         Brush.verticalGradient(
-                            listOf(Color.Black.copy(alpha = 0.25f), Color.Black.copy(alpha = 0.86f))
+                            listOf(
+                                Color.Black.copy(alpha = 0.25f),
+                                Color.Black.copy(alpha = 0.86f)
+                            )
                         )
                     )
             )
@@ -436,7 +477,7 @@ private fun AudioBackdrop(state: VlcPlayerUiState) {
 
 @Composable
 private fun PlayerTopBar(
-    state: VlcPlayerUiState,
+    state: PlayerUiState,
     videoMode: Boolean,
     onBack: () -> Unit,
     onSpeed: () -> Unit,
@@ -477,9 +518,17 @@ private fun PlayerTopBar(
         TopChip(formatSpeed(state.speed), onSpeed)
         if (videoMode) {
             TopChip("音轨", onAudio)
-            TopChip("字幕", onSubtitle)
+            TopChip(subtitleChipLabel(state), onSubtitle)
         }
     }
+}
+
+private fun subtitleChipLabel(state: PlayerUiState): String {
+    if (state.subtitleLoading) return "字幕…"
+    if (state.selectedSubtitleTrackId == null) return "字幕"
+    val index = state.selectedSubtitleId
+    val label = state.subtitleTracks.getOrNull(index)?.name
+    return label ?: "字幕"
 }
 
 @Composable
@@ -488,13 +537,13 @@ private fun TopChip(label: String, onClick: () -> Unit) {
         onClick = onClick,
         colors = ButtonDefaults.textButtonColors(contentColor = Color.White)
     ) {
-        Text(label, style = MaterialTheme.typography.labelLarge)
+        Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1)
     }
 }
 
 @Composable
 private fun AudioBottomBar(
-    state: VlcPlayerUiState,
+    state: PlayerUiState,
     sliderPosition: Float?,
     onSliderPosition: (Float) -> Unit,
     onSeekFinished: () -> Unit,
@@ -520,30 +569,7 @@ private fun AudioBottomBar(
             .padding(horizontal = 20.dp, vertical = 10.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Slider(
-            value = shown.coerceIn(0f, maxOf(duration.toFloat(), 1f)),
-            onValueChange = onSliderPosition,
-            onValueChangeFinished = onSeekFinished,
-            valueRange = 0f..maxOf(duration.toFloat(), 1f),
-            colors = SliderDefaults.colors(
-                thumbColor = Color.White,
-                activeTrackColor = MaterialTheme.colorScheme.primary,
-                inactiveTrackColor = Color.White.copy(alpha = 0.24f)
-            )
-        )
-        Row(Modifier.fillMaxWidth()) {
-            Text(
-                formatMs(shown.toLong()),
-                color = Color.White.copy(alpha = 0.8f),
-                style = MaterialTheme.typography.labelMedium
-            )
-            Spacer(Modifier.weight(1f))
-            Text(
-                formatMs(duration),
-                color = Color.White.copy(alpha = 0.8f),
-                style = MaterialTheme.typography.labelMedium
-            )
-        }
+        SeekSlider(state.positionMs.toLong(), duration, shown, onSliderPosition, onSeekFinished)
         Row(
             horizontalArrangement = Arrangement.spacedBy(22.dp),
             verticalAlignment = Alignment.CenterVertically
@@ -570,10 +596,11 @@ private fun AudioBottomBar(
 
 @Composable
 private fun PlayerBottomBar(
-    state: VlcPlayerUiState,
+    state: PlayerUiState,
     sliderPosition: Float?,
     onSliderPosition: (Float) -> Unit,
     onSeekFinished: () -> Unit,
+    onSubtitle: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val duration = state.durationMs
@@ -589,11 +616,43 @@ private fun PlayerBottomBar(
             .navigationBarsPadding()
             .padding(horizontal = 24.dp, vertical = 12.dp)
     ) {
+        SeekSlider(state.positionMs.toLong(), duration, shown, onSliderPosition, onSeekFinished)
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                formatMs(shown.toLong()),
+                color = Color.White.copy(alpha = 0.8f),
+                style = MaterialTheme.typography.labelMedium
+            )
+            Spacer(Modifier.weight(1f))
+            TopChip(subtitleChipLabel(state), onSubtitle)
+            Spacer(Modifier.weight(1f))
+            Text(
+                formatMs(duration),
+                color = Color.White.copy(alpha = 0.8f),
+                style = MaterialTheme.typography.labelMedium
+            )
+        }
+    }
+}
+
+@Composable
+private fun SeekSlider(
+    positionMs: Long,
+    durationMs: Long,
+    shown: Float,
+    onSliderPosition: (Float) -> Unit,
+    onSeekFinished: () -> Unit
+) {
+    val upper = maxOf(durationMs.toFloat(), 1f)
+    Column(Modifier.fillMaxWidth()) {
         Slider(
-            value = shown.coerceIn(0f, maxOf(duration.toFloat(), 1f)),
+            value = shown.coerceIn(0f, upper),
             onValueChange = onSliderPosition,
             onValueChangeFinished = onSeekFinished,
-            valueRange = 0f..maxOf(duration.toFloat(), 1f),
+            valueRange = 0f..upper,
             colors = SliderDefaults.colors(
                 thumbColor = Color.White,
                 activeTrackColor = MaterialTheme.colorScheme.primary,
@@ -602,13 +661,13 @@ private fun PlayerBottomBar(
         )
         Row(Modifier.fillMaxWidth()) {
             Text(
-                formatMs(shown.toLong()),
+                formatMs(shown.toLong().takeIf { it > 0 } ?: positionMs),
                 color = Color.White.copy(alpha = 0.8f),
                 style = MaterialTheme.typography.labelMedium
             )
             Spacer(Modifier.weight(1f))
             Text(
-                formatMs(duration),
+                formatMs(durationMs),
                 color = Color.White.copy(alpha = 0.8f),
                 style = MaterialTheme.typography.labelMedium
             )
@@ -661,11 +720,7 @@ private fun ChoiceMenu(
             )
             options.forEach { (value, label) ->
                 DropdownMenuItem(
-                    text = {
-                        Text(
-                            if (abs(value - selected) < 0.01f) "$label  ✓" else label
-                        )
-                    },
+                    text = { Text(if (abs(value - selected) < 0.01f) "$label  ✓" else label) },
                     onClick = {
                         expanded = false
                         onSelect(value)
@@ -682,7 +737,8 @@ private fun TrackMenu(
     tracks: List<TrackOption>,
     selected: Int,
     onDismiss: () -> Unit,
-    onSelect: (Int) -> Unit
+    onSelect: (Int) -> Unit,
+    emptyHint: String = "没有可选轨道"
 ) {
     var expanded by remember { mutableStateOf(true) }
     Box {
@@ -696,7 +752,7 @@ private fun TrackMenu(
                 style = MaterialTheme.typography.labelLarge
             )
             if (tracks.isEmpty()) {
-                DropdownMenuItem(text = { Text("没有可选轨道") }, onClick = {})
+                DropdownMenuItem(text = { Text(emptyHint) }, onClick = {})
             }
             tracks.forEach { track ->
                 DropdownMenuItem(
@@ -718,7 +774,7 @@ private fun TrackMenu(
 }
 
 @Composable
-private fun PlaylistSheet(state: VlcPlayerUiState, onSelect: (Int) -> Unit) {
+private fun PlaylistSheet(state: PlayerUiState, onSelect: (Int) -> Unit) {
     Column(
         Modifier
             .fillMaxWidth()
@@ -739,7 +795,9 @@ private fun PlaylistSheet(state: VlcPlayerUiState, onSelect: (Int) -> Unit) {
                         .background(
                             if (index == state.playlistIndex) {
                                 MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
-                            } else Color.Transparent
+                            } else {
+                                Color.Transparent
+                            }
                         )
                         .padding(horizontal = 24.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -749,7 +807,9 @@ private fun PlaylistSheet(state: VlcPlayerUiState, onSelect: (Int) -> Unit) {
                         contentDescription = null,
                         tint = if (index == state.playlistIndex) {
                             MaterialTheme.colorScheme.primary
-                        } else MaterialTheme.colorScheme.onSurfaceVariant
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
                     )
                     Spacer(Modifier.width(12.dp))
                     Text(
@@ -768,7 +828,7 @@ private fun PlaylistSheet(state: VlcPlayerUiState, onSelect: (Int) -> Unit) {
 }
 
 @Composable
-private fun LyricsSheet(state: VlcPlayerUiState) {
+private fun LyricsSheet(state: PlayerUiState) {
     Column(
         Modifier
             .fillMaxWidth()
@@ -814,9 +874,9 @@ private fun ErrorPane(message: String, onRetry: () -> Unit, modifier: Modifier =
     }
 }
 
-private fun formatSpeed(speed: Float): String = String.format(Locale.US, "%.2fx", speed)
+internal fun formatSpeed(speed: Float): String = String.format(Locale.US, "%.2fx", speed)
 
-private fun formatMs(ms: Long): String {
+internal fun formatMs(ms: Long): String {
     val total = (ms / 1000L).coerceAtLeast(0L)
     val hours = total / 3600L
     val minutes = (total % 3600L) / 60L

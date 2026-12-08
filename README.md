@@ -15,10 +15,14 @@
   - PDF 使用系统 `PdfRenderer` 逐页渲染；
   - DOCX / XLSX / PPTX（以及 ODT / ODS / ODP）离线提取文本预览，不依赖网络和第三方转换服务。
 - **全能视频播放**：
-  - 基于 libVLC 软件解码，覆盖 WMV / AVI / RMVB / TS / M2TS / FLV / MP4 / MKV / WebM 等常见与桌面容器；
-  - 4K 视频不设分辨率上限，优先硬件解码，失败时自动回退软件解码；
-  - 手机端支持左右拖动快进/快退、±10 秒按钮、0.5x–3x 倍速；
-  - 支持视频内置音轨与字幕轨切换，可关闭字幕；本地与 WebDAV / FTP / SMB 远程文件均可直接播放。
+  - 基于 ijkplayer（自带 FFmpeg + SDL）解码，覆盖 WMV / AVI / RMVB / TS / M2TS / FLV / MP4 / MKV / WebM 等常见与桌面容器；
+  - 可用时走 MediaCodec 硬件解码，其余格式回退 FFmpeg 软解，4K 不设分辨率上限；
+  - 手机端支持左右拖动快进/快退、±10 秒按钮、0.5x–3x 倍速（SoundTouch 变速不变调）；
+  - 音轨实时切换；字幕支持外挂 SRT / VTT / ASS(SSA) / PGS(.sup) 与容器内嵌字幕轨，可关闭字幕；
+  - 字幕由应用自行解析并叠加渲染：ASS 保留原字体、颜色、描边与 `\pos`/`\an`/`\fad` 等标签，
+    PGS 按 HDMV 运行长度编码解出位图后绘制，因此图形字幕也能正常显示；
+  - 本地与 WebDAV / FTP / SMB 远程文件均可直接播放：远程文件由应用内的回环 HTTP 服务按 Range
+    流式提供，SMB 也能被播放器随机读取与拖动定位。
 - **本地音乐播放器**：
   - 自动把当前目录下的音乐组成播放列表，支持上一首 / 下一首与自动续播；
   - 读取音频内置标题、艺术家、专辑与专辑封面，无封面时使用品牌占位图；
@@ -64,7 +68,9 @@
 | FTP | Apache Commons Net（FTP / 显式 FTPS） |
 | PDF | `android.graphics.pdf.PdfRenderer` |
 | Office | 自实现 OOXML / ODF ZIP+XML 文本提取 |
-| 播放 | libVLC 3.6.5 软件解码（全格式视频 + 音频、字幕/音轨/倍速） |
+| 播放 | ijkplayer 0.8.8（FFmpeg + SDL，全格式视频 + 音频、音轨/倍速） |
+| 字幕 | 自实现 SRT / VTT / ASS 解析与 Canvas 渲染，PGS(HDMV) 位图解码，Matroska / MPEG-TS 内嵌轨解封装 |
+| 远程播放 | NanoHTTPD 回环 Range 服务 + 随机访问读取层（本地 / WebDAV / SMB / FTP 统一为 `http://`) |
 | 凭据 | Android Keystore + AES/GCM |
 | 缓存 | 自实现 LRU 文件缓存 + JSON 索引 |
 | TV 配置 | NanoHTTPD 局域网表单 + ZXing 二维码 |
@@ -79,16 +85,18 @@ app/src/main/java/com/cctomato/tomatofile/
 │   ├── fs/           本地 / WebDAV / SMB / FTP 客户端
 │   ├── image/        EXIF 元数据读取
 │   ├── model/        数据模型与文件类型分类
+│   ├── player/       回环媒体流服务、随机访问读取层、时长探测
 │   ├── preview/      文本、Office、PDF 渲染
 │   ├── repo/         客户端管理与按需下载
-│   └── store/        存储配置与用户设置
+│   ├── store/        存储配置与用户设置
+│   └── subtitle/     字幕模型、SRT/VTT/ASS 解析、PGS 解码、内嵌轨解封装
 ├── ui/
 │   ├── browse/       文件浏览器
 │   ├── cache/        缓存管理
 │   ├── components/   通用 Material 3 组件
 │   ├── home/         首页
 │   ├── nav/          路由与 Base64 路径编码
-│   ├── player/       视频 / 音频播放器
+│   ├── player/       视频 / 音频播放器、字幕叠加渲染
 │   ├── preview/      文本 / PDF / Office / 外部打开
 │   ├── settings/     主题、权限、缓存、关于
 │   ├── source/       添加 / 编辑存储
@@ -144,6 +152,12 @@ TOMATO_KEY_PASSWORD=tomato-2026-release \
 - WebDAV 目前使用 Basic 认证，不使用 Digest / OAuth。
 - 暂不支持 SFTP（后续可基于 SSH 库扩展）。
 - 图片作者信息依赖文件中的 EXIF/XMP 字段，不是所有图片都带有该信息。
+- 字幕方面：
+  - DVB / Teletext 位图字幕（`.ts` 里的 `DVB_SUBTITLE`）与 VobSub(`.sub`/`.idx`) 会被识别但不解码，
+    因为它们的位图没有公开的调色板/解码规则；PGS(`.sup` / Blu-ray `HDMV PGS`) 完整支持；
+  - ASS 只渲染文本与常用样式（字体、字号、颜色、粗斜体、描边、阴影、`\an`/`\pos`/`\fad`），
+    卡拉 OK、绘图(`\p`)、裁剪(`\clip`)与特效代码不渲染；
+  - 字体优先使用系统字体，找不到时回退默认字体，不加载外挂字体文件。
 
 ## License
 
