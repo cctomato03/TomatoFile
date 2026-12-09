@@ -39,16 +39,17 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Forward10
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
-import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Subtitles
+import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -56,7 +57,6 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -69,9 +69,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.foundation.focusable
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -84,6 +93,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.cctomato.tomatofile.ui.components.GradientButton
 import com.cctomato.tomatofile.ui.theme.TomatoAccents
+import com.cctomato.tomatofile.ui.tv.LocalTvMode
 import com.cctomato.tomatofile.ui.tv.tvFocus
 import com.cctomato.tomatofile.util.findActivity
 import kotlinx.coroutines.delay
@@ -91,6 +101,9 @@ import java.util.Locale
 import kotlin.math.abs
 
 private val SPEEDS = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f, 3f)
+
+/** Which control sheet is currently open. Only one can be open at a time. */
+private enum class PlayerSheet { NONE, SPEED, AUDIO, SUBTITLE, PLAYLIST, LYRICS }
 
 @Composable
 fun PlayerScreen(
@@ -106,16 +119,18 @@ fun PlayerScreen(
     }
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
+    val tvMode = LocalTvMode.current
+    val focusRoot = remember { FocusRequester() }
+
     var controlsVisible by remember { mutableStateOf(true) }
     var sliderPosition by remember { mutableStateOf<Float?>(null) }
     var dragging by remember { mutableStateOf(false) }
     var dragAmount by remember { mutableFloatStateOf(0f) }
     var widthPx by remember { mutableIntStateOf(1) }
-    var showSpeed by remember { mutableStateOf(false) }
-    var showAudio by remember { mutableStateOf(false) }
-    var showSubtitle by remember { mutableStateOf(false) }
-    var showPlaylist by remember { mutableStateOf(false) }
-    var showLyrics by remember { mutableStateOf(false) }
+    var sheet by remember { mutableStateOf(PlayerSheet.NONE) }
+
+    // Brief on-screen feedback for double-tap play/pause and TV seek keys.
+    var toast by remember { mutableStateOf<String?>(null) }
 
     DisposableEffect(Unit) {
         val previous = activity?.requestedOrientation
@@ -134,22 +149,96 @@ fun PlayerScreen(
         }
     }
 
+    // Auto-hide controls while playing. Paused playback keeps them on screen so the user can act.
     LaunchedEffect(controlsVisible, state.playing, videoMode) {
         if (controlsVisible && state.playing && videoMode) {
-            delay(4000L)
+            delay(4500L)
             controlsVisible = false
         }
     }
 
-    BackHandler { onBack() }
+    // Give the D-pad an initial target on TV so the first arrow key lands on the toolbar.
+    LaunchedEffect(tvMode, videoMode) {
+        if (tvMode) runCatching { focusRoot.requestFocus() }
+    }
+
+    LaunchedEffect(toast) {
+        if (toast != null) {
+            delay(1200L)
+            toast = null
+        }
+    }
+
+    BackHandler {
+        if (sheet != PlayerSheet.NONE) sheet = PlayerSheet.NONE else onBack()
+    }
 
     Box(
         Modifier
             .fillMaxSize()
             .background(Color.Black)
+            .focusRequester(focusRoot)
+            .focusable()
+            .onPreviewKeyEvent { event ->
+                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                when (event.key) {
+                    // D-pad centre toggles the toolbar first, then play/pause.
+                    Key.DirectionCenter, Key.Enter -> {
+                        if (!controlsVisible) {
+                            controlsVisible = true
+                        } else {
+                            viewModel.togglePlayPause()
+                            toast = if (state.playing) "已暂停" else "继续播放"
+                        }
+                        true
+                    }
+                    // Left/Right seek, which is the fastest way to scrub with a remote.
+                    Key.DirectionLeft -> {
+                        viewModel.seekBy(-10_000L)
+                        toast = "快退 10 秒"
+                        controlsVisible = true
+                        true
+                    }
+                    Key.DirectionRight -> {
+                        viewModel.seekBy(10_000L)
+                        toast = "快进 10 秒"
+                        controlsVisible = true
+                        true
+                    }
+                    Key.DirectionUp, Key.DirectionDown -> {
+                        controlsVisible = !controlsVisible
+                        true
+                    }
+                    Key.MediaPlayPause -> {
+                        viewModel.togglePlayPause()
+                        true
+                    }
+                    Key.MediaFastForward -> {
+                        viewModel.seekBy(10_000L)
+                        true
+                    }
+                    Key.MediaRewind -> {
+                        viewModel.seekBy(-10_000L)
+                        true
+                    }
+                    Key.Back -> {
+                        if (sheet != PlayerSheet.NONE) sheet = PlayerSheet.NONE else onBack()
+                        true
+                    }
+                    else -> false
+                }
+            }
             .onSizeChanged { widthPx = it.width.coerceAtLeast(1) }
-            .pointerInput(Unit) {
-                detectTapGestures { controlsVisible = !controlsVisible }
+            .pointerInput(state.durationMs, state.playing) {
+                // Single tap toggles the toolbar, double tap toggles play/pause.
+                detectTapGestures(
+                    onTap = { controlsVisible = !controlsVisible },
+                    onDoubleTap = {
+                        viewModel.togglePlayPause()
+                        toast = if (state.playing) "已暂停" else "继续播放"
+                        controlsVisible = true
+                    }
+                )
             }
             .pointerInput(state.durationMs) {
                 detectHorizontalDragGestures(
@@ -174,7 +263,7 @@ fun PlayerScreen(
             }
     ) {
         if (videoMode) {
-            VideoSurface(state = state, viewModel = viewModel)
+            VideoSurface(viewModel = viewModel)
         } else {
             AudioBackdrop(state)
         }
@@ -200,15 +289,43 @@ fun PlayerScreen(
             }
         }
 
+        toast?.let { message ->
+            Box(
+                Modifier
+                    .align(Alignment.Center)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color.Black.copy(alpha = 0.68f))
+                    .padding(horizontal = 22.dp, vertical = 12.dp)
+            ) {
+                Text(message, color = Color.White, style = MaterialTheme.typography.titleMedium)
+            }
+        }
+
         when {
             state.loading -> CircularProgressIndicator(
                 modifier = Modifier.align(Alignment.Center),
                 color = Color.White
             )
-            state.error != null -> ErrorPane(
+            state.error != null && !videoMode -> ErrorPane(
                 message = state.error ?: "",
                 onRetry = { viewModel.retry() },
                 modifier = Modifier.align(Alignment.Center)
+            )
+        }
+
+        // A codec problem must not hide the video behind a modal error; show it as a slim banner.
+        if (state.error != null && videoMode) {
+            Text(
+                state.error ?: "",
+                color = Color.White,
+                style = MaterialTheme.typography.labelMedium,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 56.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color.Black.copy(alpha = 0.62f))
+                    .padding(horizontal = 14.dp, vertical = 8.dp)
             )
         }
 
@@ -220,135 +337,144 @@ fun PlayerScreen(
             Box(Modifier.fillMaxSize()) {
                 PlayerTopBar(
                     state = state,
-                    videoMode = videoMode,
-                    onBack = onBack,
-                    onSpeed = { showSpeed = true },
-                    onAudio = { showAudio = true },
-                    onSubtitle = { showSubtitle = true }
+                    onBack = onBack
                 )
 
-                if (videoMode) {
-                    Row(
-                        Modifier
-                            .align(Alignment.Center)
-                            .padding(horizontal = 24.dp),
-                        horizontalArrangement = Arrangement.spacedBy(18.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        RoundControl(Icons.Rounded.Replay10, "快退 10 秒", 58) {
-                            viewModel.seekBy(-10_000L)
-                        }
-                        RoundControl(
-                            if (state.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                            if (state.playing) "暂停" else "播放",
-                            82
-                        ) {
-                            controlsVisible = true
-                            viewModel.togglePlayPause()
-                        }
-                        RoundControl(Icons.Rounded.Forward10, "快进 10 秒", 58) {
-                            viewModel.seekBy(10_000L)
-                        }
-                    }
-                }
-
-                val onSeekFinished = {
-                    sliderPosition?.let { viewModel.seekTo(it.toLong()) }
-                    sliderPosition = null
-                }
-                val onSliderPosition: (Float) -> Unit = {
-                    sliderPosition = it
-                    controlsVisible = true
-                }
-
-                if (videoMode) {
-                    PlayerBottomBar(
-                        state = state,
-                        sliderPosition = sliderPosition,
-                        onSliderPosition = onSliderPosition,
-                        onSeekFinished = onSeekFinished,
-                        onSubtitle = { showSubtitle = true },
-                        modifier = Modifier.align(Alignment.BottomCenter)
-                    )
-                } else {
-                    AudioBottomBar(
-                        state = state,
-                        sliderPosition = sliderPosition,
-                        onSliderPosition = onSliderPosition,
-                        onSeekFinished = onSeekFinished,
-                        onSpeed = { showSpeed = true },
-                        onPlaylist = { showPlaylist = true },
-                        onLyrics = { showLyrics = true },
-                        onPrev = { viewModel.previous() },
-                        onToggle = { viewModel.togglePlayPause() },
-                        onNext = { viewModel.next() },
-                        modifier = Modifier.align(Alignment.BottomCenter)
-                    )
-                }
+                PlayerBottomBar(
+                    state = state,
+                    videoMode = videoMode,
+                    sliderPosition = sliderPosition,
+                    onSliderPosition = {
+                        sliderPosition = it
+                        controlsVisible = true
+                    },
+                    onSeekFinished = {
+                        sliderPosition?.let { viewModel.seekTo(it.toLong()) }
+                        sliderPosition = null
+                    },
+                    onToggle = { viewModel.togglePlayPause() },
+                    onRewind = { viewModel.seekBy(-10_000L) },
+                    onForward = { viewModel.seekBy(10_000L) },
+                    onSpeed = { sheet = PlayerSheet.SPEED },
+                    onAudio = { sheet = PlayerSheet.AUDIO },
+                    onSubtitle = { sheet = PlayerSheet.SUBTITLE },
+                    onPlaylist = { sheet = PlayerSheet.PLAYLIST },
+                    onLyrics = { sheet = PlayerSheet.LYRICS },
+                    onPrev = { viewModel.previous() },
+                    onNext = { viewModel.next() },
+                    modifier = Modifier.align(Alignment.BottomCenter)
+                )
             }
         }
     }
 
-    if (showSpeed) {
-        ChoiceMenu(
+    when (sheet) {
+        PlayerSheet.SPEED -> ControlSheet(
             title = "播放速度",
-            options = SPEEDS.map { speed -> speed to formatSpeed(speed) },
-            selected = state.speed,
-            onDismiss = { showSpeed = false },
-            onSelect = {
-                viewModel.setSpeed(it)
-                showSpeed = false
+            onDismiss = { sheet = PlayerSheet.NONE }
+        ) {
+            SPEEDS.forEach { speed ->
+                SheetRow(
+                    label = formatSpeed(speed),
+                    selected = abs(speed - state.speed) < 0.01f,
+                    onClick = {
+                        viewModel.setSpeed(speed)
+                        sheet = PlayerSheet.NONE
+                    }
+                )
             }
-        )
-    }
-    if (showAudio) {
-        TrackMenu(
+        }
+
+        PlayerSheet.AUDIO -> ControlSheet(
             title = "音轨",
-            tracks = state.audioTracks,
-            selected = state.selectedAudioId,
-            onDismiss = { showAudio = false },
-            onSelect = {
-                viewModel.selectAudio(it)
-                showAudio = false
+            subtitle = if (state.audioTracks.isEmpty()) "这个文件没有可选音轨" else null,
+            onDismiss = { sheet = PlayerSheet.NONE }
+        ) {
+            state.audioTracks.forEach { track ->
+                SheetRow(
+                    label = track.name,
+                    selected = track.id == state.selectedAudioId,
+                    onClick = { viewModel.selectAudio(track.id) }
+                )
             }
-        )
-    }
-    if (showSubtitle) {
-        TrackMenu(
+        }
+
+        PlayerSheet.SUBTITLE -> ControlSheet(
             title = "字幕",
-            tracks = listOf(TrackOption(-1, "关闭字幕")) + state.subtitleTracks,
-            selected = state.selectedSubtitleId,
-            onDismiss = { showSubtitle = false },
-            onSelect = {
-                viewModel.selectSubtitle(it)
-                showSubtitle = false
-            }
-        )
-    }
-    if (showPlaylist) {
-        ModalBottomSheet(onDismissRequest = { showPlaylist = false }) {
-            PlaylistSheet(
-                state = state,
-                onSelect = {
-                    viewModel.playPlaylist(it)
-                    showPlaylist = false
+            subtitle = if (state.subtitleTracks.isEmpty()) "这个文件没有内嵌字幕" else null,
+            onDismiss = { sheet = PlayerSheet.NONE }
+        ) {
+            SheetRow(
+                label = "关闭字幕",
+                selected = state.selectedSubtitleId <= 0,
+                onClick = {
+                    viewModel.selectSubtitleById(0)
+                    sheet = PlayerSheet.NONE
                 }
             )
+            state.subtitleTracks.forEach { track ->
+                SheetRow(
+                    label = track.name,
+                    selected = track.id == state.selectedSubtitleId,
+                    onClick = { viewModel.selectSubtitleById(track.id) }
+                )
+            }
         }
-    }
-    if (showLyrics) {
-        ModalBottomSheet(onDismissRequest = { showLyrics = false }) {
-            LyricsSheet(state)
+
+        PlayerSheet.PLAYLIST -> ControlSheet(
+            title = "播放列表 · ${state.playlist.size} 首",
+            onDismiss = { sheet = PlayerSheet.NONE }
+        ) {
+            state.playlist.forEachIndexed { index, item ->
+                SheetRow(
+                    label = item.title,
+                    selected = index == state.playlistIndex,
+                    onClick = {
+                        viewModel.playPlaylist(index)
+                        sheet = PlayerSheet.NONE
+                    },
+                    leadingIcon = Icons.Rounded.MusicNote
+                )
+            }
         }
+
+        PlayerSheet.LYRICS -> ControlSheet(
+            title = "歌词",
+            onDismiss = { sheet = PlayerSheet.NONE }
+        ) {
+            when {
+                state.lyricsLoading -> Text(
+                    "正在匹配歌词…",
+                    color = Color.White.copy(alpha = 0.7f),
+                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp)
+                )
+                state.lyrics != null -> Text(
+                    state.lyrics ?: "",
+                    color = Color.White,
+                    modifier = Modifier
+                        .height(360.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 24.dp, vertical = 12.dp),
+                    style = MaterialTheme.typography.bodyLarge
+                )
+                else -> Text(
+                    state.lyricsError ?: "暂无歌词",
+                    color = Color.White.copy(alpha = 0.7f),
+                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp)
+                )
+            }
+        }
+
+        PlayerSheet.NONE -> Unit
     }
 }
 
 /**
- * mpv renders into a [SurfaceView]. The surface is handed to the view model as soon as it
- * exists and detached on dispose so a configuration change cannot leave a dangling reference.
+ * mpv renders into a [SurfaceView]. The surface is handed to the view model as soon as it exists
+ * and detached on dispose so a configuration change cannot leave a dangling reference.
  */
 @Composable
-private fun VideoSurface(state: PlayerUiState, viewModel: PlayerViewModel) {
+private fun VideoSurface(viewModel: PlayerViewModel) {
     AndroidView(
         factory = { ctx ->
             FrameLayout(ctx).apply {
@@ -474,14 +600,7 @@ private fun AudioBackdrop(state: PlayerUiState) {
 }
 
 @Composable
-private fun PlayerTopBar(
-    state: PlayerUiState,
-    videoMode: Boolean,
-    onBack: () -> Unit,
-    onSpeed: () -> Unit,
-    onAudio: () -> Unit,
-    onSubtitle: () -> Unit
-) {
+private fun PlayerTopBar(state: PlayerUiState, onBack: () -> Unit) {
     Row(
         Modifier
             .fillMaxWidth()
@@ -510,170 +629,162 @@ private fun PlayerTopBar(
                     .joinToString(" · "),
                 color = Color.White.copy(alpha = 0.62f),
                 style = MaterialTheme.typography.labelSmall,
-                maxLines = 1
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
-        }
-        TopChip(formatSpeed(state.speed), onSpeed)
-        if (videoMode) {
-            TopChip("音轨", onAudio)
-            TopChip(subtitleChipLabel(state), onSubtitle)
         }
     }
 }
 
-private fun subtitleChipLabel(state: PlayerUiState): String {
-    val label = state.subtitleTracks.firstOrNull { it.id == state.selectedSubtitleId }?.name
-    return label ?: "字幕"
-}
-
-@Composable
-private fun TopChip(label: String, onClick: () -> Unit) {    TextButton(
-        onClick = onClick,
-        colors = ButtonDefaults.textButtonColors(contentColor = Color.White)
-    ) {
-        Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1)
-    }
-}
-
-@Composable
-private fun AudioBottomBar(
-    state: PlayerUiState,
-    sliderPosition: Float?,
-    onSliderPosition: (Float) -> Unit,
-    onSeekFinished: () -> Unit,
-    onSpeed: () -> Unit,
-    onPlaylist: () -> Unit,
-    onLyrics: () -> Unit,
-    onPrev: () -> Unit,
-    onToggle: () -> Unit,
-    onNext: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val duration = state.durationMs
-    val shown = sliderPosition ?: state.positionMs.toFloat()
-    Column(
-        modifier
-            .fillMaxWidth()
-            .background(
-                Brush.verticalGradient(
-                    listOf(Color.Transparent, Color.Black.copy(alpha = 0.88f))
-                )
-            )
-            .navigationBarsPadding()
-            .padding(horizontal = 20.dp, vertical = 10.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        SeekSlider(state.positionMs.toLong(), duration, shown, onSliderPosition, onSeekFinished)
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(22.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            RoundControl(Icons.Rounded.SkipPrevious, "上一首", 52, onPrev)
-            RoundControl(
-                if (state.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                if (state.playing) "暂停" else "播放",
-                72,
-                onToggle
-            )
-            RoundControl(Icons.Rounded.SkipNext, "下一首", 52, onNext)
-        }
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            TopChip("倍速 ${formatSpeed(state.speed)}", onSpeed)
-            TopChip("列表", onPlaylist)
-            TopChip("歌词", onLyrics)
-        }
-    }
-}
-
+/**
+ * Single toolbar holding every playback control, so nothing is duplicated elsewhere on screen.
+ *
+ * Layout: the seek bar with one time pair above it, then one row with rewind / play / forward and
+ * the secondary actions. The same tree serves phone and TV; on TV the controls are larger and get
+ * D-pad focus rings via [tvFocus].
+ */
 @Composable
 private fun PlayerBottomBar(
     state: PlayerUiState,
+    videoMode: Boolean,
     sliderPosition: Float?,
     onSliderPosition: (Float) -> Unit,
     onSeekFinished: () -> Unit,
+    onToggle: () -> Unit,
+    onRewind: () -> Unit,
+    onForward: () -> Unit,
+    onSpeed: () -> Unit,
+    onAudio: () -> Unit,
     onSubtitle: () -> Unit,
+    onPlaylist: () -> Unit,
+    onLyrics: () -> Unit,
+    onPrev: () -> Unit,
+    onNext: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val tv = LocalTvMode.current
     val duration = state.durationMs
     val shown = sliderPosition ?: state.positionMs.toFloat()
+
     Column(
         modifier
             .fillMaxWidth()
             .background(
                 Brush.verticalGradient(
-                    listOf(Color.Transparent, Color.Black.copy(alpha = 0.82f))
+                    listOf(Color.Transparent, Color.Black.copy(alpha = 0.86f))
                 )
             )
             .navigationBarsPadding()
-            .padding(horizontal = 24.dp, vertical = 12.dp)
+            .padding(horizontal = if (tv) 32.dp else 20.dp, vertical = 10.dp)
     ) {
-        SeekSlider(state.positionMs.toLong(), duration, shown, onSliderPosition, onSeekFinished)
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                formatMs(shown.toLong()),
-                color = Color.White.copy(alpha = 0.8f),
-                style = MaterialTheme.typography.labelMedium
-            )
-            Spacer(Modifier.weight(1f))
-            TopChip(subtitleChipLabel(state), onSubtitle)
-            Spacer(Modifier.weight(1f))
-            Text(
-                formatMs(duration),
-                color = Color.White.copy(alpha = 0.8f),
-                style = MaterialTheme.typography.labelMedium
-            )
-        }
-    }
-}
-
-@Composable
-private fun SeekSlider(
-    positionMs: Long,
-    durationMs: Long,
-    shown: Float,
-    onSliderPosition: (Float) -> Unit,
-    onSeekFinished: () -> Unit
-) {
-    val upper = maxOf(durationMs.toFloat(), 1f)
-    Column(Modifier.fillMaxWidth()) {
+        // The slider owns the only copy of the elapsed position.
         Slider(
-            value = shown.coerceIn(0f, upper),
+            value = shown.coerceIn(0f, maxOf(duration.toFloat(), 1f)),
             onValueChange = onSliderPosition,
             onValueChangeFinished = onSeekFinished,
-            valueRange = 0f..upper,
+            valueRange = 0f..maxOf(duration.toFloat(), 1f),
             colors = SliderDefaults.colors(
                 thumbColor = Color.White,
                 activeTrackColor = MaterialTheme.colorScheme.primary,
                 inactiveTrackColor = Color.White.copy(alpha = 0.24f)
             )
         )
-        Row(Modifier.fillMaxWidth()) {
+
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
-                formatMs(shown.toLong().takeIf { it > 0 } ?: positionMs),
-                color = Color.White.copy(alpha = 0.8f),
+                formatMs(shown.toLong()),
+                color = Color.White.copy(alpha = 0.85f),
                 style = MaterialTheme.typography.labelMedium
             )
             Spacer(Modifier.weight(1f))
             Text(
-                formatMs(durationMs),
-                color = Color.White.copy(alpha = 0.8f),
+                formatMs(duration),
+                color = Color.White.copy(alpha = 0.85f),
                 style = MaterialTheme.typography.labelMedium
             )
+        }
+
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(top = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (!videoMode) {
+                ControlButton(
+                    icon = Icons.Rounded.SkipPrevious,
+                    description = "上一首",
+                    size = if (tv) 56 else 44,
+                    onClick = onPrev
+                )
+            } else {
+                ControlButton(
+                    icon = Icons.Rounded.Replay10,
+                    description = "快退 10 秒",
+                    size = if (tv) 56 else 44,
+                    onClick = onRewind
+                )
+            }
+
+            ControlButton(
+                icon = if (state.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                description = if (state.playing) "暂停" else "播放",
+                size = if (tv) 72 else 60,
+                filled = true,
+                onClick = onToggle
+            )
+
+            if (!videoMode) {
+                ControlButton(
+                    icon = Icons.Rounded.SkipNext,
+                    description = "下一首",
+                    size = if (tv) 56 else 44,
+                    onClick = onNext
+                )
+            } else {
+                ControlButton(
+                    icon = Icons.Rounded.Forward10,
+                    description = "快进 10 秒",
+                    size = if (tv) 56 else 44,
+                    onClick = onForward
+                )
+            }
+
+            Spacer(Modifier.weight(1f))
+
+            // Secondary actions live here too, so the toolbar is the single place to look.
+            CompactAction("${formatSpeed(state.speed)}", onSpeed, Icons.Rounded.Speed)
+            if (videoMode) {
+                CompactAction(
+                    label = if (state.audioTracks.isEmpty()) "音轨" else "${state.audioTracks.size} 音轨",
+                    onClick = onAudio,
+                    icon = Icons.Rounded.VolumeUp
+                )
+                CompactAction(
+                    label = subtitleLabel(state),
+                    onClick = onSubtitle,
+                    icon = Icons.Rounded.Subtitles
+                )
+            } else {
+                CompactAction("列表", onPlaylist, Icons.Rounded.MusicNote)
+                CompactAction("歌词", onLyrics, Icons.Rounded.Subtitles)
+            }
         }
     }
 }
 
+private fun subtitleLabel(state: PlayerUiState): String {
+    if (state.selectedSubtitleId <= 0) return "字幕"
+    val track = state.subtitleTracks.firstOrNull { it.id == state.selectedSubtitleId }
+    return track?.name?.substringBefore(" · ") ?: "字幕"
+}
+
 @Composable
-private fun RoundControl(
+private fun ControlButton(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     description: String,
     size: Int,
+    filled: Boolean = false,
     onClick: () -> Unit
 ) {
     IconButton(
@@ -681,173 +792,135 @@ private fun RoundControl(
         modifier = Modifier
             .size(size.dp)
             .clip(CircleShape)
-            .background(Color.White.copy(alpha = if (size > 70) 0.26f else 0.16f))
+            .background(
+                Color.White.copy(alpha = if (filled) 0.22f else 0.10f)
+            )
             .tvFocus(CircleShape)
     ) {
         Icon(
             icon,
             contentDescription = description,
             tint = Color.White,
-            modifier = Modifier.size((size * 0.48f).dp)
+            modifier = Modifier.size((size * 0.5f).dp)
         )
     }
 }
 
+/** Icon + label action for the secondary controls on the right of the toolbar. */
 @Composable
-private fun ChoiceMenu(
-    title: String,
-    options: List<Pair<Float, String>>,
-    selected: Float,
-    onDismiss: () -> Unit,
-    onSelect: (Float) -> Unit
+private fun CompactAction(
+    label: String,
+    onClick: () -> Unit,
+    icon: androidx.compose.ui.graphics.vector.ImageVector
 ) {
-    var expanded by remember { mutableStateOf(true) }
-    Box {
-        DropdownMenu(expanded = expanded, onDismissRequest = {
-            expanded = false
-            onDismiss()
-        }) {
-            Text(
-                title,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                style = MaterialTheme.typography.labelLarge
-            )
-            options.forEach { (value, label) ->
-                DropdownMenuItem(
-                    text = { Text(if (abs(value - selected) < 0.01f) "$label  ✓" else label) },
-                    onClick = {
-                        expanded = false
-                        onSelect(value)
-                    }
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun TrackMenu(
-    title: String,
-    tracks: List<TrackOption>,
-    selected: Int,
-    onDismiss: () -> Unit,
-    onSelect: (Int) -> Unit,
-    emptyHint: String = "没有可选轨道"
-) {
-    var expanded by remember { mutableStateOf(true) }
-    Box {
-        DropdownMenu(expanded = expanded, onDismissRequest = {
-            expanded = false
-            onDismiss()
-        }) {
-            Text(
-                title,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                style = MaterialTheme.typography.labelLarge
-            )
-            if (tracks.isEmpty()) {
-                DropdownMenuItem(text = { Text(emptyHint) }, onClick = {})
-            }
-            tracks.forEach { track ->
-                DropdownMenuItem(
-                    text = {
-                        Text(
-                            (if (track.id == selected) "✓ " else "") + track.name,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    },
-                    onClick = {
-                        expanded = false
-                        onSelect(track.id)
-                    }
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun PlaylistSheet(state: PlayerUiState, onSelect: (Int) -> Unit) {
-    Column(
+    val tv = LocalTvMode.current
+    var focused by remember { mutableStateOf(false) }
+    Row(
         Modifier
-            .fillMaxWidth()
-            .navigationBarsPadding()
-            .padding(bottom = 24.dp)
+            .padding(start = if (tv) 14.dp else 6.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(
+                if (focused) Color.White.copy(alpha = 0.26f) else Color.White.copy(alpha = 0.10f)
+            )
+            .onFocusChanged { focused = it.isFocused }
+            .tvFocus(RoundedCornerShape(10.dp))
+            .clickable { onClick() }
+            .padding(
+                horizontal = if (tv) 14.dp else 10.dp,
+                vertical = if (tv) 10.dp else 7.dp
+            ),
+        verticalAlignment = Alignment.CenterVertically
     ) {
+        Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+        Spacer(Modifier.width(5.dp))
         Text(
-            "播放列表 · ${state.playlist.size} 首",
-            modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp),
-            style = MaterialTheme.typography.titleMedium
+            label,
+            color = Color.White,
+            style = MaterialTheme.typography.labelMedium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
-        LazyColumn(contentPadding = PaddingValues(vertical = 8.dp)) {
-            itemsIndexed(state.playlist) { index, item ->
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clickable { onSelect(index) }
-                        .background(
-                            if (index == state.playlistIndex) {
-                                MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
-                            } else {
-                                Color.Transparent
-                            }
-                        )
-                        .padding(horizontal = 24.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        Icons.Rounded.MusicNote,
-                        contentDescription = null,
-                        tint = if (index == state.playlistIndex) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        }
-                    )
-                    Spacer(Modifier.width(12.dp))
-                    Text(
-                        item.title,
-                        modifier = Modifier.weight(1f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    if (index == state.playlistIndex) {
-                        Text("正在播放", style = MaterialTheme.typography.labelSmall)
-                    }
-                }
+    }
+}
+
+@Composable
+private fun ControlSheet(
+    title: String,
+    subtitle: String? = null,
+    onDismiss: () -> Unit,
+    content: @Composable () -> Unit
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = Color(0xFF1C1B1B),
+        contentColor = Color.White
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(bottom = 20.dp)
+        ) {
+            Text(
+                title,
+                modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp),
+                color = Color.White,
+                style = MaterialTheme.typography.titleMedium
+            )
+            subtitle?.let {
+                Text(
+                    it,
+                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp),
+                    color = Color.White.copy(alpha = 0.62f),
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+            LazyColumn(contentPadding = PaddingValues(vertical = 6.dp)) {
+                item { content() }
             }
         }
     }
 }
 
+/** One selectable row in a control sheet, with D-pad focus highlighting. */
 @Composable
-private fun LyricsSheet(state: PlayerUiState) {
-    Column(
+private fun SheetRow(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    leadingIcon: androidx.compose.ui.graphics.vector.ImageVector? = null
+) {
+    var focused by remember { mutableStateOf(false) }
+    Row(
         Modifier
             .fillMaxWidth()
-            .navigationBarsPadding()
-            .padding(horizontal = 24.dp, vertical = 12.dp)
+            .focusable()
+            .onFocusChanged { focused = it.isFocused }
+            .clickable { onClick() }
+            .background(
+                when {
+                    focused -> Color.White.copy(alpha = 0.16f)
+                    selected -> MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                    else -> Color.Transparent
+                }
+            )
+            .padding(horizontal = 24.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        Text("歌词", style = MaterialTheme.typography.titleMedium)
-        Spacer(Modifier.height(12.dp))
-        when {
-            state.lyricsLoading -> Row(verticalAlignment = Alignment.CenterVertically) {
-                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                Spacer(Modifier.width(10.dp))
-                Text("正在匹配歌词…")
-            }
-            state.lyrics != null -> Text(
-                state.lyrics,
-                modifier = Modifier
-                    .height(360.dp)
-                    .verticalScroll(rememberScrollState()),
-                style = MaterialTheme.typography.bodyLarge
-            )
-            else -> Text(
-                state.lyricsError ?: "暂无歌词",
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+        leadingIcon?.let {
+            Icon(it, contentDescription = null, tint = Color.White.copy(alpha = 0.7f))
+            Spacer(Modifier.width(12.dp))
+        }
+        Text(
+            label,
+            modifier = Modifier.weight(1f),
+            color = Color.White,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.bodyLarge
+        )
+        if (selected) {
+            Text("✓", color = MaterialTheme.colorScheme.primary)
         }
     }
 }

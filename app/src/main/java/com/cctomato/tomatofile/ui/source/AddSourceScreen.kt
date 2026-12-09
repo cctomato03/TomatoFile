@@ -1,6 +1,8 @@
 package com.cctomato.tomatofile.ui.source
 
+import android.net.Uri
 import android.os.Environment
+import android.provider.DocumentsContract
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -13,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -53,6 +56,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -94,6 +99,34 @@ fun AddSourceScreen(
     var bridge by remember { mutableStateOf<SourceBridgeServer?>(null) }
     var bridgeReceived by remember { mutableStateOf(false) }
     var bridgeError by remember { mutableStateOf<String?>(null) }
+
+    // Directory picker for LOCAL sources: asking the user to type an absolute path is error prone,
+    // so the system folder picker provides it instead. The tree URI is resolved to a real path when
+    // possible; otherwise the picker result is shown as-is so the entry is still usable.
+    val pickFolder = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val path = runCatching { volumePathOf(appContext, uri) }.getOrNull()
+        if (path.isNullOrBlank()) {
+            bridgeError = "无法解析该目录的路径，请换一个目录"
+            return@rememberLauncherForActivityResult
+        }
+        // Keep read access across restarts for the chosen tree, which mirrors what the file
+        // browser needs when it walks this folder later.
+        runCatching {
+            appContext.contentResolver.takePersistableUriPermission(
+                uri,
+                android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        }
+        viewModel.update { current ->
+            current.copy(
+                localPath = path,
+                name = current.name.ifBlank { path.substringAfterLast('/') }
+            )
+        }
+    }
 
     fun closeBridge() {
         bridge?.stop()
@@ -151,6 +184,9 @@ fun AddSourceScreen(
             Column(
                 Modifier
                     .fillMaxSize()
+                    // Keeps the focused field above the soft keyboard instead of letting it be
+                    // covered, which matters for the long WebDAV / SMB forms.
+                    .imePadding()
                     .padding(padding)
             ) {
                 ScreenTopBar(
@@ -209,10 +245,27 @@ fun AddSourceScreen(
                     when (form.type) {
                         SourceType.LOCAL -> {
                             item {
+                                // Picking the directory is the primary action; the text field stays
+                                // for cases where a path is pasted or the picker cannot resolve one.
+                                OutlinedButton(
+                                    onClick = { pickFolder.launch(null) },
+                                    shape = RoundedCornerShape(16.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Folder,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("选择目录")
+                                }
+                            }
+                            item {
                                 FormField(
                                     label = "本地目录",
                                     value = form.localPath,
-                                    placeholder = "/storage/emulated/0",
+                                    placeholder = "点击上面的按钮选择，或手动填写路径",
                                     leadingIcon = Icons.Rounded.Folder,
                                     onValueChange = { viewModel.update { f -> f.copy(localPath = it) } }
                                 )
@@ -681,4 +734,26 @@ private fun TestResultCard(message: String, success: Boolean) {
         Spacer(Modifier.width(8.dp))
         Text(message, style = MaterialTheme.typography.bodyMedium, color = foreground)
     }
+}
+/**
+ * Converts a Storage Access Framework tree URI into a filesystem path.
+ *
+ * The system folder picker only hands back `content://` URIs; the file browser works with real
+ * paths, so the common primary/sd card volumes are translated here. Anything else returns null and
+ * the caller asks for a different folder.
+ */
+private fun volumePathOf(context: android.content.Context, uri: Uri): String? {
+    val docId = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull() ?: return null
+    val parts = docId.split(':', limit = 2)
+    val volume = parts.getOrNull(0).orEmpty()
+    val relative = parts.getOrNull(1).orEmpty()
+
+    val base = when {
+        volume.equals("primary", ignoreCase = true) ->
+            Environment.getExternalStorageDirectory().absolutePath
+        volume.startsWith("home", ignoreCase = true) -> null
+        else -> "/storage/$volume"
+    } ?: return null
+
+    return if (relative.isBlank()) base else "$base/${relative.trim('/')}"
 }

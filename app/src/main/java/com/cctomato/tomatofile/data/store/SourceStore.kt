@@ -1,7 +1,6 @@
 package com.cctomato.tomatofile.data.store
 
 import android.content.Context
-import android.os.Environment
 import com.cctomato.tomatofile.data.crypto.TokenCrypto
 import com.cctomato.tomatofile.data.model.FileSource
 import com.cctomato.tomatofile.data.model.SourceType
@@ -22,14 +21,9 @@ class SourceStore(private val context: Context, private val crypto: TokenCrypto)
     val sources: StateFlow<List<FileSource>> = _sources.asStateFlow()
 
     init {
-        val loaded = load()
-        if (loaded.isEmpty()) {
-            val seeded = seedLocal()
-            _sources.value = listOf(seeded)
-            persist(listOf(seeded))
-        } else {
-            _sources.value = loaded
-        }
+        // No seeded entry: a built-in "device storage" row is just clutter on the home screen, and
+        // a local folder is something the user picks explicitly in the add-source flow.
+        _sources.value = load().filterNot { it.builtIn }
     }
 
     private fun load(): List<FileSource> {
@@ -45,19 +39,6 @@ class SourceStore(private val context: Context, private val crypto: TokenCrypto)
     private fun persist(list: List<FileSource>) {
         val encoded = list.map { it.copy(password = crypto.encrypt(it.password)) }
         prefs.edit().putString(KEY_SOURCES, gson.toJson(encoded)).apply()
-    }
-
-    private fun seedLocal(): FileSource {
-        val external = runCatching { Environment.getExternalStorageDirectory().absolutePath }
-            .getOrNull()
-        val root = external?.takeIf { it.isNotBlank() } ?: context.filesDir.absolutePath
-        return FileSource(
-            id = "local-default",
-            type = SourceType.LOCAL,
-            name = "本机存储",
-            localPath = root,
-            builtIn = true
-        )
     }
 
     fun get(id: String): FileSource? = _sources.value.firstOrNull { it.id == id }

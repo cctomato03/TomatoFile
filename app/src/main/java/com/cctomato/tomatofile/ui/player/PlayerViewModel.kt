@@ -347,8 +347,9 @@ class PlayerViewModel(
     /**
      * Rebuilds the track menus from mpv's `track-list` property.
      *
-     * The UI indexes tracks by their position in these lists, and the underlying value is mpv's
-     * track id, which is what `aid` / `sid` expect.
+     * That property is a single-line JSON array, so it has to be parsed as JSON rather than as
+     * text. Note that track ids are only unique *within* a type (audio and subtitle ids both start
+     * at 1), which is why the selected values are compared per list.
      */
     private fun refreshTracks() {
         val audio = ArrayList<TrackOption>()
@@ -356,27 +357,39 @@ class PlayerViewModel(
         val audioIds = ArrayList<Int>()
         val subIds = ArrayList<Int>()
 
-        mpv.trackList()?.lineSequence()?.forEach { line ->
-            val type = valueOfKey(line, "type") ?: return@forEach
-            val id = valueOfKey(line, "id")?.toIntOrNull() ?: return@forEach
-            val lang = valueOfKey(line, "lang") ?: "und"
-            val title = valueOfKey(line, "title")
-            val codec = valueOfKey(line, "codec")
-            val label = buildList {
-                if (lang.isNotBlank() && lang != "und") add(langLabel(lang))
-                if (!title.isNullOrBlank()) add(title)
-                if (!codec.isNullOrBlank()) add(codec)
-                if (isEmpty()) add("轨道 $id")
-            }.joinToString(" · ")
+        val tracks = runCatching {
+            JSONArray(mpv.trackList().orEmpty())
+        }.getOrNull()
 
-            when (type) {
-                "audio" -> {
-                    audio += TrackOption(id, label)
-                    audioIds += id
+        if (tracks != null) {
+            for (i in 0 until tracks.length()) {
+                val track = tracks.optJSONObject(i) ?: continue
+                val type = track.optString("type")
+                val id = track.optInt("id", -1)
+                if (id < 0) continue
+                val lang = track.optString("lang")
+                val title = track.optString("title")
+                val codec = track.optString("codec-desc").ifBlank {
+                    track.optString("codec")
                 }
-                "sub" -> {
-                    subs += TrackOption(id, label)
-                    subIds += id
+                val channels = track.optString("demux-channels")
+                val label = buildList {
+                    if (title.isNotBlank()) add(title)
+                    if (lang.isNotBlank() && lang != "und") add(langLabel(lang))
+                    if (channels.isNotBlank()) add(channels)
+                    if (codec.isNotBlank()) add(codec)
+                    if (isEmpty()) add("轨道 $id")
+                }.joinToString(" · ")
+
+                when (type) {
+                    "audio" -> {
+                        audio += TrackOption(id, label)
+                        audioIds += id
+                    }
+                    "sub" -> {
+                        subs += TrackOption(id, label)
+                        subIds += id
+                    }
                 }
             }
         }
@@ -394,16 +407,6 @@ class PlayerViewModel(
                 selectedSubtitleId = currentSub
             )
         }
-    }
-
-    /** Extracts `key: value` from one line of mpv's track-list dump. */
-    private fun valueOfKey(line: String, key: String): String? {
-        val cleaned = line.trim().removePrefix("{").removeSuffix("}")
-        val separator = cleaned.indexOf(':')
-        if (separator < 0) return null
-        val lineKey = cleaned.substring(0, separator).trim().trim('"')
-        if (!lineKey.equals(key, ignoreCase = true)) return null
-        return cleaned.substring(separator + 1).trim().trim('"').trimEnd(',')
     }
 
     private fun langLabel(code: String): String = when (code.lowercase(Locale.ROOT)) {
