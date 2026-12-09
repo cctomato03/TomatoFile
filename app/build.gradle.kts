@@ -19,6 +19,7 @@ android {
         versionCode = appVersionCode
         versionName = appVersionName
         vectorDrawables.useSupportLibrary = true
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             // x86 (32-bit) is not needed on phones/TVs and would add another ~50 MB.
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
@@ -118,14 +119,11 @@ dependencies {
 
     implementation("androidx.exifinterface:exifinterface:1.3.7")
 
-    // ijkplayer ships its own FFmpeg build, so WMV / AVI / RMVB / TS / M2TS / FLV decode
-    // without going through the platform MediaCodec list. The Java API is packaged in a
-    // separate AAR from the per-ABI native payloads; both are required.
-    implementation(files("libs/ijkplayer-java-0.8.8.aar"))
-    implementation(files("libs/ijkplayer-armv7a-0.8.8.aar"))
-    implementation(files("libs/ijkplayer-arm64-0.8.8.aar"))
-    implementation(files("libs/ijkplayer-x86_64-0.8.8.aar"))
-    implementation("androidx.annotation:annotation:1.7.1")
+    // libmpv (mpv + its own FFmpeg + libass) is the playback engine. Unlike ijkplayer's
+    // module-lite build it decodes the full range of Blu-ray audio (AC3 / EAC3 / TrueHD / DTS),
+    // renders ASS/PGS subtitles natively through libass, and supports hardware decoding plus
+    // realtime seek/rate changes — all of which the app needs.
+    implementation(files("libs/libmpv-0.5.1.aar"))
 
     implementation("io.coil-kt:coil-compose:2.7.0")
     implementation("io.coil-kt:coil-gif:2.7.0")
@@ -143,4 +141,9 @@ dependencies {
 
     debugImplementation("androidx.compose.ui:ui-tooling")
     testImplementation("junit:junit:4.13.2")
+
+    // Instrumented checks run on a real device/emulator, which is the only place the loopback
+    // server's real socket behaviour can be verified.
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
 }

@@ -16,10 +16,9 @@ import java.io.RandomAccessFile
 /**
  * Byte-addressable view of one media file.
  *
- * ijkplayer pulls media through a loopback HTTP server (see [MediaStreamServer]) and the subtitle
- * demuxers read the same bytes through this interface. Everything therefore goes through ranged
- * reads, so a remote file is never fully downloaded up front and seeking behaves identically for
- * local, WebDAV, SMB and FTP sources.
+ * The player reads media through a loopback HTTP server (see [MediaStreamServer]) backed by this
+ * interface. Everything therefore goes through ranged reads, so a remote file is never fully
+ * downloaded up front and seeking behaves identically for local, WebDAV, SMB and FTP sources.
  */
 interface RandomAccessReader : Closeable {
     /** Total byte length, or -1 when the backend did not report one. */

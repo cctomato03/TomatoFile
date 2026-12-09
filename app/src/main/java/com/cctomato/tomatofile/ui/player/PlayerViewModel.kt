@@ -15,13 +15,10 @@ import com.cctomato.tomatofile.data.model.FsPaths
 import com.cctomato.tomatofile.data.model.PreviewKind
 import com.cctomato.tomatofile.data.model.SourceType
 import com.cctomato.tomatofile.data.player.MediaStreamServer
+import com.cctomato.tomatofile.data.player.MpvPlayer
 import com.cctomato.tomatofile.data.player.MpegTsDuration
 import com.cctomato.tomatofile.data.player.RandomAccessReader
 import com.cctomato.tomatofile.data.player.RandomAccessReaders
-import com.cctomato.tomatofile.data.subtitle.SubtitleCodec
-import com.cctomato.tomatofile.data.subtitle.SubtitleCue
-import com.cctomato.tomatofile.data.subtitle.SubtitleRepository
-import com.cctomato.tomatofile.data.subtitle.SubtitleTrack
 import com.cctomato.tomatofile.tomatoContainer
 import com.cctomato.tomatofile.ui.nav.Routes
 import kotlinx.coroutines.Dispatchers
@@ -37,10 +34,6 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
-import tv.danmaku.ijk.media.player.IMediaPlayer
-import tv.danmaku.ijk.media.player.IjkMediaPlayer
-
-import tv.danmaku.ijk.media.player.misc.ITrackInfo
 import java.io.File
 import java.net.URLEncoder
 import java.util.Locale
@@ -70,9 +63,6 @@ data class PlayerUiState(
     val subtitleTracks: List<TrackOption> = emptyList(),
     val selectedAudioId: Int = -1,
     val selectedSubtitleId: Int = -1,
-    val subtitleCues: List<SubtitleCue> = emptyList(),
-    val selectedSubtitleTrackId: String? = null,
-    val subtitleLoading: Boolean = false,
     val albumArt: Bitmap? = null,
     val playlist: List<PlayerPlaylistItem> = emptyList(),
     val playlistIndex: Int = 0,
@@ -82,15 +72,14 @@ data class PlayerUiState(
 )
 
 /**
- * ijkplayer-backed media engine.
+ * mpv-backed media engine.
  *
- * Every source (local, WebDAV, SMB, FTP) is served to ijkplayer through a loopback HTTP server
- * ([MediaStreamServer]) fed by a [RandomAccessReader]. That gives ijk a seekable `http://` URL for
- * files it could not otherwise reach (SMB), and lets the subtitle pipeline read the same bytes.
+ * mpv is the playback engine because its bundled FFmpeg decodes the full Blu-ray audio set
+ * (AC3 / EAC3 / TrueHD / DTS) and it embeds libass, so video, audio and subtitles all work in one
+ * player with realtime seek and rate changes. ijkplayer's public builds lacked both.
  *
- * Subtitles are decoded here rather than by ijk because its bundled FFmpeg has no libass and cannot
- * render bitmap subtitles: SRT / VTT / ASS are parsed in Kotlin and drawn over the video surface,
- * and PGS is decoded into ARGB bitmaps.
+ * Every source is served to mpv through a loopback HTTP server ([MediaStreamServer]) fed by a
+ * [RandomAccessReader], which gives local, WebDAV, SMB and FTP the same seekable `http://` URL.
  */
 class PlayerViewModel(
     application: Application,
@@ -105,32 +94,41 @@ class PlayerViewModel(
     private val _state = MutableStateFlow(PlayerUiState())
     val state: StateFlow<PlayerUiState> = _state.asStateFlow()
 
-    private var player: IjkMediaPlayer? = null
+    private val mpv = MpvPlayer(app, object : MpvPlayer.Callback {
+        override fun onPropertyChanged(name: String) = onMpvProperty(name)
+        override fun onEvent(eventId: Int) = onMpvEvent(eventId)
+        override fun onLog(message: String) = Unit
+    })
+
     private var streamServer: MediaStreamServer? = null
     private var mediaUrl: String? = null
     private var mediaReader: RandomAccessReader? = null
-    private var subtitleRepository: SubtitleRepository? = null
 
     private var currentSource: FileSource? = null
     private var currentEntry: FileEntry? = null
     private var surface: Surface? = null
 
+    /** mpv track ids mapped to the entries exposed in the UI. */
+    private var audioTrackIds: List<Int> = emptyList()
+    private var subtitleTrackIds: List<Int> = emptyList()
 
     private var infoJob: Job? = null
     private var lyricsJob: Job? = null
     private var durationJob: Job? = null
-    private var subtitleJob: Job? = null
+    private var progressJob: Job? = null
     private var fallbackDurationMs = 0L
     private val http = OkHttpClient()
 
-    /** Embedded subtitle tracks reported by ijk, kept so the "关闭字幕" entry stays consistent. */
-
-
     init {
-        IjkMediaPlayer.loadLibrariesOnce(null)
-        IjkMediaPlayer.native_setLogLevel(LOG_LEVEL_SILENT)
+        mpv.init()
+        mpv.observe("time-pos", MPV_FORMAT_DOUBLE)
+        mpv.observe("duration", MPV_FORMAT_DOUBLE)
+        mpv.observe("pause", MPV_FORMAT_FLAG)
+        mpv.observe("track-list")
+        mpv.observe("speed", MPV_FORMAT_DOUBLE)
+        mpv.observe("paused-for-cache", MPV_FORMAT_FLAG)
         load()
-        viewModelScope.launch {
+        progressJob = viewModelScope.launch {
             while (isActive) {
                 syncProgress()
                 delay(500L)
@@ -171,7 +169,8 @@ class PlayerViewModel(
             val audioEntries = if (isVideo) emptyList() else siblings
                 .filter { it.kind == PreviewKind.AUDIO }
                 .sortedWith(compareBy<FileEntry> { it.name.lowercase() })
-            val playlistEntries = if (isVideo) listOf(entry) else audioEntries.ifEmpty { listOf(entry) }
+            val playlistEntries =
+                if (isVideo) listOf(entry) else audioEntries.ifEmpty { listOf(entry) }
             val index = playlistEntries.indexOfFirst { it.path == entry.path }.coerceAtLeast(0)
 
             _state.update {
@@ -180,7 +179,9 @@ class PlayerViewModel(
                     sourceName = source.name,
                     title = titleFor(entry, isVideo),
                     isVideo = isVideo,
-                    playlist = playlistEntries.map { item -> PlayerPlaylistItem(item, item.name, "") },
+                    playlist = playlistEntries.map { item ->
+                        PlayerPlaylistItem(item, item.name, "")
+                    },
                     playlistIndex = index
                 )
             }
@@ -204,7 +205,6 @@ class PlayerViewModel(
             infoJob?.cancel()
             lyricsJob?.cancel()
             durationJob?.cancel()
-            subtitleJob?.cancel()
             fallbackDurationMs = 0L
 
             val isVideo = requestedKind == "video" ||
@@ -224,9 +224,6 @@ class PlayerViewModel(
                     subtitleTracks = emptyList(),
                     selectedAudioId = -1,
                     selectedSubtitleId = -1,
-                    subtitleCues = emptyList(),
-                    selectedSubtitleTrackId = null,
-                    subtitleLoading = isVideo,
                     albumArt = null,
                     artist = "",
                     album = "",
@@ -244,7 +241,6 @@ class PlayerViewModel(
                     it.copy(
                         loading = false,
                         buffering = false,
-                        subtitleLoading = false,
                         error = error.message ?: "无法打开文件"
                     )
                 }
@@ -260,338 +256,210 @@ class PlayerViewModel(
                     it.copy(
                         loading = false,
                         buffering = false,
-                        subtitleLoading = false,
                         error = error.message ?: "无法提供媒体流"
                     )
                 }
                 return@launch
             }
 
-            val previousUrl = mediaUrl
-            val previousReader = mediaReader
-
-            // Point ijk at the new stream before tearing the old one down, so switching tracks or
-            // playlist items never leaves the player reading a closed reader.
-            openPlayer(url, isVideo)
+            mediaUrl?.let { previous -> streamServer?.unregister(previous) }
+            if (mediaReader !== reader) runCatching { mediaReader?.close() }
             mediaUrl = url
             mediaReader = reader
 
-            previousUrl?.let { old -> streamServer?.unregister(old) }
-            // unregister() closes the reader registered under that URL. The old reader belongs to
-            // the previous media item, so closing it here is correct; the new reader stays live.
-            if (previousReader !== reader) runCatching { previousReader?.close() }
+            surface?.let { mpv.attachSurface(it) }
+            mpv.setSpeed(_state.value.speed)
+            mpv.play(url)
 
             if (isVideo) {
                 loadVideoDuration(source, entry)
-                loadSubtitles(source, entry, reader)
             } else {
                 loadAudioInfo(source, entry)
             }
         }
     }
 
-    private fun mimeFor(entry: FileEntry): String = when (entry.extension.lowercase(Locale.ROOT)) {
-        "mkv" -> "video/x-matroska"
-        "mp4", "m4v" -> "video/mp4"
-        "ts", "m2ts", "mts" -> "video/mp2t"
-        "webm" -> "video/webm"
-        "avi" -> "video/x-msvideo"
-        "flv" -> "video/x-flv"
-        "mov" -> "video/quicktime"
-        "wmv" -> "video/x-ms-wmv"
-        "mp3" -> "audio/mpeg"
-        "flac" -> "audio/flac"
-        "m4a" -> "audio/mp4"
-        "ogg", "oga" -> "audio/ogg"
-        "wav" -> "audio/wav"
-        "wma" -> "audio/x-ms-wma"
-        else -> "application/octet-stream"
-    }
-
-    private fun openPlayer(url: String, isVideo: Boolean) {
-        releasePlayer()
-        val mediaPlayer = IjkMediaPlayer().apply {
-            setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "soundtouch", 1L)
-            setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "packet-buffering", 1L)
-            setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "framedrop", 1L)
-            setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "mediacodec", 1L)
-            setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "mediacodec-auto-rotate", 1L)
-            setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "mediacodec-hevc", 1L)
-            setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "mediacodec-handle-resolution-change", 1L)
-            setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "reconnect", 1L)
-            setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "timeout", 15_000_000L)
-            // Bitmap subtitles cannot be drawn by ijk, and decoding text here would duplicate the
-            // overlay renderer; keep ijk's subtitle pipeline completely out of the way.
-            setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "subtitle", 0L)
-            setOnPreparedListener { mp ->
-                mp.setVolume(1f, 1f)
-                // setSpeed lives on IjkMediaPlayer, not on the IMediaPlayer interface.
-                (mp as? IjkMediaPlayer)?.setSpeed(_state.value.speed)
-                // Audio playback has no surface; video picks it up whenever it is ready.
-                surface?.let { mp.setSurface(it) }
-                mp.start()
-                _state.update { it.copy(buffering = false) }
-                refreshTracks()
-            }
-            setOnCompletionListener { onCompletion() }
-            setOnErrorListener { _, what, extra ->
-                _state.update {
-                    it.copy(
-                        loading = false,
-                        playing = false,
-                        buffering = false,
-                        subtitleLoading = false,
-                        error = errorMessage(what, extra)
-                    )
-                }
-                true
-            }
-            setOnInfoListener { _, what, _ ->
-                when (what) {
-                    IMediaPlayer.MEDIA_INFO_BUFFERING_START ->
-                        _state.update { it.copy(buffering = true) }
-                    IMediaPlayer.MEDIA_INFO_BUFFERING_END ->
-                        _state.update { it.copy(buffering = false) }
-                    IMediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START ->
-                        _state.update { it.copy(buffering = false, playing = true) }
-                    IMediaPlayer.MEDIA_INFO_AUDIO_RENDERING_START ->
-                        _state.update { it.copy(playing = true) }
-                    else -> Unit
-                }
-                true
-            }
-            setOnVideoSizeChangedListener { _, _, _, _, _ -> Unit }
+    private fun mimeFor(entry: FileEntry): String =
+        when (entry.extension.lowercase(Locale.ROOT)) {
+            "mkv" -> "video/x-matroska"
+            "mp4", "m4v" -> "video/mp4"
+            "ts", "m2ts", "mts" -> "video/mp2t"
+            "webm" -> "video/webm"
+            "avi" -> "video/x-msvideo"
+            "flv" -> "video/x-flv"
+            "mov" -> "video/quicktime"
+            "wmv" -> "video/x-ms-wmv"
+            "mp3" -> "audio/mpeg"
+            "flac" -> "audio/flac"
+            "m4a" -> "audio/mp4"
+            "ogg", "oga" -> "audio/ogg"
+            "wav" -> "audio/wav"
+            "wma" -> "audio/x-ms-wma"
+            else -> "application/octet-stream"
         }
 
-        player = mediaPlayer
-        runCatching { mediaPlayer.setDataSource(url) }
-            .onFailure { error ->
-                _state.update {
-                    it.copy(
-                        loading = false,
-                        buffering = false,
-                        subtitleLoading = false,
-                        error = error.message ?: "无法打开媒体"
-                    )
+    // ---------------------------------------------------------------- mpv events
+
+    private fun onMpvProperty(name: String) {
+        when (name) {
+            "track-list", "current-tracks/audio", "current-tracks/sub" -> refreshTracks()
+            "duration" -> {
+                val duration = mpv.durationMs()
+                if (duration > 0L) {
+                    _state.update { it.copy(durationMs = duration, buffering = false) }
                 }
-                return
             }
-        mediaPlayer.prepareAsync()
+            "pause" -> _state.update { it.copy(playing = !isPaused()) }
+            "speed" -> Unit
+            "paused-for-cache" -> Unit
+        }
     }
 
-    private fun releasePlayer() {
-        val existing = player ?: return
-        player = null
-        runCatching { existing.setOnPreparedListener(null) }
-        runCatching { existing.setOnCompletionListener(null) }
-        runCatching { existing.setOnErrorListener(null) }
-        runCatching { existing.setOnInfoListener(null) }
-        runCatching { existing.setOnTimedTextListener(null) }
-        runCatching { existing.stop() }
-        runCatching { existing.release() }
+    private fun onMpvEvent(eventId: Int) {
+        when (eventId) {
+            MPV_EVENT_FILE_LOADED -> {
+                _state.update { it.copy(buffering = false, loading = false) }
+                refreshTracks()
+            }
+            MPV_EVENT_END_FILE -> onCompletion()
+        }
     }
 
-    private fun errorMessage(what: Int, extra: Int): String = when (what) {
-        IMediaPlayer.MEDIA_ERROR_UNSUPPORTED, IMediaPlayer.MEDIA_ERROR_MALFORMED ->
-            "这个媒体无法解码或格式不受支持"
-        IMediaPlayer.MEDIA_ERROR_IO -> "读取媒体失败，请检查网络或权限"
-        IMediaPlayer.MEDIA_ERROR_TIMED_OUT -> "读取超时，请重试"
-        else -> "播放失败（$what/$extra）"
-    }
+    private fun isPaused(): Boolean = runCatching {
+        _state.value.playing.not()
+    }.getOrDefault(false)
 
     // ---------------------------------------------------------------- surface
 
     fun attachSurface(surface: Surface) {
         this.surface = surface
-        player?.setSurface(surface)
+        mpv.attachSurface(surface)
     }
 
     fun detachSurface(target: Surface? = null) {
         if (target != null && surface !== target) return
-        player?.setSurface(null)
+        mpv.detachSurface()
         surface = null
     }
 
     // ---------------------------------------------------------------- tracks
 
-    private fun refreshTracks() {
-        val mediaPlayer = player ?: return
-        val tracks = runCatching { mediaPlayer.trackInfo }.getOrNull() ?: return
-
-        // getTrackInfo() returns one entry per container stream in order, so the array position is
-        // the same stream index that selectTrack() and getSelectedTrack() expect.
-        val audio = ArrayList<TrackOption>()
-        tracks.forEachIndexed { index, track ->
-            val type = runCatching { track.trackType }
-                .getOrDefault(ITrackInfo.MEDIA_TRACK_TYPE_UNKNOWN)
-            if (type == ITrackInfo.MEDIA_TRACK_TYPE_AUDIO) {
-                audio += TrackOption(index, trackName(track, index, "音轨"))
-            }
-        }
-        val selectedAudio = runCatching {
-            mediaPlayer.getSelectedTrack(ITrackInfo.MEDIA_TRACK_TYPE_AUDIO)
-        }.getOrDefault(-1)
-
-        _state.update { it.copy(audioTracks = audio, selectedAudioId = selectedAudio) }
-    }
-
-    private fun trackName(track: ITrackInfo, index: Int, fallback: String): String {
-        val language = runCatching { track.language }.getOrNull()
-        val inline = runCatching { track.infoInline }.getOrNull()
-        val codec = inline?.split(',')?.getOrNull(1)?.trim()
-        val parts = buildList {
-            if (!language.isNullOrBlank() && language != "und") add(language)
-            if (!codec.isNullOrBlank()) add(codec)
-            if (isEmpty()) add("$fallback ${index + 1}")
-        }
-        return parts.joinToString(" · ")
-    }
-
-    // ---------------------------------------------------------------- subtitles
-
-    private fun loadSubtitles(source: FileSource, entry: FileEntry, reader: RandomAccessReader) {
-        val repository = SubtitleRepository(container.repository, source, entry, reader)
-        subtitleRepository = repository
-        subtitleJob = viewModelScope.launch {
-            val tracks = withContext(Dispatchers.IO) { repository.discover() }
-            if (currentEntry?.path != entry.path) return@launch
-
-            // Publish the catalog before the state so a UI tap can never outrun it.
-            subtitleCatalog = tracks
-            val options = tracks.mapIndexed { index, track ->
-                TrackOption(index, track.label)
-            }
-            _state.update {
-                it.copy(
-                    subtitleTracks = options,
-                    subtitleLoading = false
-                )
-            }
-
-            // The preferred track is chosen after discovery finishes; selecting inside this job
-            // would cancel the very coroutine doing the selecting.
-            val preferred = tracks.firstOrNull { it.codec != SubtitleCodec.PGS && it.isChinese() }
-                ?: tracks.firstOrNull { it.codec != SubtitleCodec.PGS && it.isEnglish() }
-                ?: tracks.firstOrNull { it.codec != SubtitleCodec.PGS }
-            preferred?.let { selectSubtitleTrack(it) }
-        }.also { subtitleJob }
-    }
-
-
-    /** Subtitle tracks discovered for the current media, in the order shown in the menu. */
-    private var subtitleCatalog: List<SubtitleTrack> = emptyList()
-    private fun SubtitleTrack.isChinese(): Boolean {
-        val code = language?.lowercase(Locale.ROOT).orEmpty()
-        return code.startsWith("zh") || code in setOf("chs", "cht", "chi", "zho")
-    }
-
-    private fun SubtitleTrack.isEnglish(): Boolean {
-        val code = language?.lowercase(Locale.ROOT).orEmpty()
-        return code == "en" || code == "eng"
-    }
-
     /**
-     * Selects a subtitle track from a fresh coroutine rather than the discovery job, because
-     * [selectSubtitleTrack] cancels the job it runs in.
+     * Rebuilds the track menus from mpv's `track-list` property.
+     *
+     * The UI indexes tracks by their position in these lists, and the underlying value is mpv's
+     * track id, which is what `aid` / `sid` expect.
      */
-    private fun launchSelectLater(track: SubtitleTrack) {
-        viewModelScope.launch {
-            kotlinx.coroutines.yield()
-            subtitleJob?.cancel()
-            selectSubtitleTrack(track)
-        }
-    }
+    private fun refreshTracks() {
+        val audio = ArrayList<TrackOption>()
+        val subs = ArrayList<TrackOption>()
+        val audioIds = ArrayList<Int>()
+        val subIds = ArrayList<Int>()
 
-    fun selectSubtitleTrack(track: SubtitleTrack) {
-        val repository = subtitleRepository ?: return
-        subtitleJob?.cancel()
-        subtitleJob = viewModelScope.launch {
-            _state.update {
-                it.copy(
-                    subtitleLoading = true,
-                    selectedSubtitleTrackId = track.id,
-                    selectedSubtitleId = subtitleCatalog.indexOf(track),
-                    subtitleCues = emptyList()
-                )
+        mpv.trackList()?.lineSequence()?.forEach { line ->
+            val type = valueOfKey(line, "type") ?: return@forEach
+            val id = valueOfKey(line, "id")?.toIntOrNull() ?: return@forEach
+            val lang = valueOfKey(line, "lang") ?: "und"
+            val title = valueOfKey(line, "title")
+            val codec = valueOfKey(line, "codec")
+            val label = buildList {
+                if (lang.isNotBlank() && lang != "und") add(langLabel(lang))
+                if (!title.isNullOrBlank()) add(title)
+                if (!codec.isNullOrBlank()) add(codec)
+                if (isEmpty()) add("轨道 $id")
+            }.joinToString(" · ")
+
+            when (type) {
+                "audio" -> {
+                    audio += TrackOption(id, label)
+                    audioIds += id
+                }
+                "sub" -> {
+                    subs += TrackOption(id, label)
+                    subIds += id
+                }
             }
-            val cues = withContext(Dispatchers.IO) { repository.load(track) }
-            _state.update {
-                it.copy(
-                    subtitleCues = cues,
-                    subtitleLoading = false,
-                    error = if (cues.isEmpty()) null else it.error
-                )
-            }
         }
-    }
 
-    fun selectSubtitle(index: Int) {
-        if (index < 0 || index >= subtitleCatalog.size) {
-            disableSubtitle()
-            return
-        }
-        selectSubtitleTrack(subtitleCatalog[index])
-    }
+        audioTrackIds = audioIds
+        subtitleTrackIds = subIds
+        val currentAudio = mpv.getPropertyStringSafe("current-tracks/audio/id")?.toIntOrNull() ?: -1
+        val currentSub = mpv.getPropertyStringSafe("current-tracks/sub/id")?.toIntOrNull() ?: -1
 
-    fun disableSubtitle() {
-        subtitleJob?.cancel()
         _state.update {
             it.copy(
-                subtitleCues = emptyList(),
-                selectedSubtitleTrackId = null,
-                selectedSubtitleId = -1,
-                subtitleLoading = false
+                audioTracks = audio,
+                subtitleTracks = subs,
+                selectedAudioId = currentAudio,
+                selectedSubtitleId = currentSub
             )
         }
     }
 
-    // ---------------------------------------------------------------- audio hardware tracks
+    /** Extracts `key: value` from one line of mpv's track-list dump. */
+    private fun valueOfKey(line: String, key: String): String? {
+        val cleaned = line.trim().removePrefix("{").removeSuffix("}")
+        val separator = cleaned.indexOf(':')
+        if (separator < 0) return null
+        val lineKey = cleaned.substring(0, separator).trim().trim('"')
+        if (!lineKey.equals(key, ignoreCase = true)) return null
+        return cleaned.substring(separator + 1).trim().trim('"').trimEnd(',')
+    }
+
+    private fun langLabel(code: String): String = when (code.lowercase(Locale.ROOT)) {
+        "chi", "zho", "zh", "chs", "cht" -> "中文"
+        "eng", "en" -> "English"
+        "jpn", "ja" -> "日本語"
+        "kor", "ko" -> "한국어"
+        else -> code
+    }
 
     fun selectAudio(streamId: Int) {
-        val mediaPlayer = player ?: return
-        runCatching { mediaPlayer.selectTrack(streamId) }
+        mpv.selectAudio(streamId)
+        refreshTracks()
+    }
+
+    fun selectSubtitle(index: Int) {
+        val id = if (index < 0) 0 else subtitleTrackIds.getOrNull(index) ?: 0
+        mpv.selectSubtitle(id)
+        refreshTracks()
+    }
+
+    fun selectSubtitleById(id: Int) {
+        mpv.selectSubtitle(id)
         refreshTracks()
     }
 
     // ---------------------------------------------------------------- transport
 
     fun togglePlayPause() {
-        val mediaPlayer = player ?: return
-        if (mediaPlayer.isPlaying) mediaPlayer.pause() else mediaPlayer.start()
+        val playing = !mpv.isPlaying()
+        mpv.pause(!playing)
+        _state.update { it.copy(playing = playing) }
         syncProgress()
     }
 
     fun seekTo(positionMs: Long) {
-        val mediaPlayer = player ?: return
         val target = positionMs.coerceAtLeast(0L)
-        val duration = mediaPlayer.duration.coerceAtLeast(0L)
-        val clamped = if (duration > 0L) target.coerceAtMost(duration) else target
-        runCatching { mediaPlayer.seekTo(clamped) }
-        _state.update { it.copy(positionMs = clamped, buffering = true) }
+        mpv.seekTo(target)
+        _state.update { it.copy(positionMs = target, buffering = true) }
     }
 
     fun seekBy(deltaMs: Long) {
-        val mediaPlayer = player ?: return
-        val current = mediaPlayer.currentPosition.coerceAtLeast(0L)
-        val duration = mediaPlayer.duration.coerceAtLeast(0L)
-        val target = (current + deltaMs).coerceAtLeast(0L)
-        val clamped = if (duration > 0L) target.coerceAtMost(duration) else target
-        runCatching { mediaPlayer.seekTo(clamped) }
-        _state.update { it.copy(positionMs = clamped) }
+        mpv.seekBy(deltaMs)
+        _state.update { it.copy(buffering = true) }
     }
 
     fun setSpeed(speed: Float) {
         val value = speed.coerceIn(0.5f, 3f)
-        player?.let { mediaPlayer -> runCatching { mediaPlayer.setSpeed(value) } }
+        mpv.setSpeed(value)
         _state.update { it.copy(speed = value) }
     }
 
     private fun syncProgress() {
-        val mediaPlayer = player ?: return
-        val native = runCatching { mediaPlayer.duration }.getOrDefault(0L)
-        val duration = native.takeIf { it > 0L } ?: fallbackDurationMs
-        val position = runCatching { mediaPlayer.currentPosition }.getOrDefault(0L)
-        val playing = runCatching { mediaPlayer.isPlaying }.getOrDefault(false)
+        val duration = mpv.durationMs().takeIf { it > 0L } ?: fallbackDurationMs
+        val position = mpv.currentPositionMs()
+        val playing = mpv.isPlaying()
         _state.update {
             it.copy(
                 durationMs = duration,
@@ -605,8 +473,7 @@ class PlayerViewModel(
         val current = _state.value
         _state.update { it.copy(playing = false, buffering = false) }
         if (!current.isVideo && current.playlist.size > 1) {
-            val next = (current.playlistIndex + 1) % current.playlist.size
-            playPlaylist(next)
+            playPlaylist((current.playlistIndex + 1) % current.playlist.size)
         }
     }
 
@@ -614,8 +481,7 @@ class PlayerViewModel(
         val current = _state.value
         val item = current.playlist.getOrNull(index) ?: return
         val source = currentSource ?: return
-        val entries = current.playlist.map { it.entry }
-        prepare(source, item.entry, entries, index)
+        prepare(source, item.entry, current.playlist.map { it.entry }, index)
     }
 
     fun next() {
@@ -634,7 +500,7 @@ class PlayerViewModel(
     fun retry() = load()
 
     fun pause() {
-        runCatching { player?.pause() }
+        mpv.pause(true)
     }
 
     // ---------------------------------------------------------------- media info
@@ -651,15 +517,13 @@ class PlayerViewModel(
             } else {
                 null
             }
-            val retrieverDuration = if (pcrDuration == null) {
-                retrieverDuration(file)
-            } else {
-                0L
-            }
+            val retrieverDuration = if (pcrDuration == null) retrieverDuration(file) else 0L
             val duration = pcrDuration ?: retrieverDuration
             if (currentEntry?.path != entry.path || duration <= 0L) return@launch
             fallbackDurationMs = duration
-            _state.update { it.copy(durationMs = if (it.durationMs > 0L) it.durationMs else duration) }
+            _state.update {
+                it.copy(durationMs = if (it.durationMs > 0L) it.durationMs else duration)
+            }
         }
     }
 
@@ -755,19 +619,21 @@ class PlayerViewModel(
         infoJob?.cancel()
         lyricsJob?.cancel()
         durationJob?.cancel()
-        subtitleJob?.cancel()
-        releasePlayer()
+        progressJob?.cancel()
+        mpv.destroy()
         mediaUrl?.let { streamServer?.unregister(it) }
         mediaUrl = null
         runCatching { mediaReader?.close() }
         mediaReader = null
-        runCatching { streamServer?.releaseAll() }
         runCatching { streamServer?.close() }
         streamServer = null
         super.onCleared()
     }
 
     private companion object {
-        const val LOG_LEVEL_SILENT = 0
+        const val MPV_FORMAT_DOUBLE = 5
+        const val MPV_FORMAT_FLAG = 3
+        const val MPV_EVENT_END_FILE = 7
+        const val MPV_EVENT_FILE_LOADED = 8
     }
 }

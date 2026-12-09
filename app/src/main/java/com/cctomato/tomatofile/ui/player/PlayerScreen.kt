@@ -175,7 +175,6 @@ fun PlayerScreen(
     ) {
         if (videoMode) {
             VideoSurface(state = state, viewModel = viewModel)
-            SubtitleOverlay(state = state)
         } else {
             AudioBackdrop(state)
         }
@@ -319,7 +318,6 @@ fun PlayerScreen(
             title = "字幕",
             tracks = listOf(TrackOption(-1, "关闭字幕")) + state.subtitleTracks,
             selected = state.selectedSubtitleId,
-            emptyHint = if (state.subtitleLoading) "正在查找字幕…" else "没有找到字幕",
             onDismiss = { showSubtitle = false },
             onSelect = {
                 viewModel.selectSubtitle(it)
@@ -346,7 +344,7 @@ fun PlayerScreen(
 }
 
 /**
- * ijkplayer renders into a [SurfaceView]. The surface is handed to the view model as soon as it
+ * mpv renders into a [SurfaceView]. The surface is handed to the view model as soon as it
  * exists and detached on dispose so a configuration change cannot leave a dangling reference.
  */
 @Composable
@@ -524,16 +522,12 @@ private fun PlayerTopBar(
 }
 
 private fun subtitleChipLabel(state: PlayerUiState): String {
-    if (state.subtitleLoading) return "字幕…"
-    if (state.selectedSubtitleTrackId == null) return "字幕"
-    val index = state.selectedSubtitleId
-    val label = state.subtitleTracks.getOrNull(index)?.name
+    val label = state.subtitleTracks.firstOrNull { it.id == state.selectedSubtitleId }?.name
     return label ?: "字幕"
 }
 
 @Composable
-private fun TopChip(label: String, onClick: () -> Unit) {
-    TextButton(
+private fun TopChip(label: String, onClick: () -> Unit) {    TextButton(
         onClick = onClick,
         colors = ButtonDefaults.textButtonColors(contentColor = Color.White)
     ) {
