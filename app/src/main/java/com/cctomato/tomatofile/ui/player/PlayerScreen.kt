@@ -16,22 +16,22 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -53,7 +53,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
@@ -86,9 +85,13 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.cctomato.tomatofile.ui.components.GradientButton
@@ -154,6 +157,33 @@ fun PlayerScreen(
         if (controlsVisible && state.playing && videoMode) {
             delay(4500L)
             controlsVisible = false
+        }
+    }
+
+    // The system status / navigation bars follow the on-screen controls: they stay visible together
+    // with the title bar and hide with it, so playback can use the whole display.
+    DisposableEffect(activity, controlsVisible, videoMode, sheet) {
+        val window = activity?.window
+        if (window != null) {
+            val controller = WindowCompat.getInsetsController(window, window.decorView)
+            val showBars = controlsVisible || !videoMode || sheet != PlayerSheet.NONE
+            if (showBars) {
+                controller.show(WindowInsetsCompat.Type.systemBars())
+            } else {
+                controller.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+        onDispose { }
+    }
+
+    // Leaving the player must restore the bars for the rest of the app.
+    DisposableEffect(activity) {
+        onDispose {
+            val window = activity?.window ?: return@onDispose
+            WindowCompat.getInsetsController(window, window.decorView)
+                .show(WindowInsetsCompat.Type.systemBars())
         }
     }
 
@@ -635,13 +665,13 @@ private fun PlayerTopBar(state: PlayerUiState, onBack: () -> Unit) {
         }
     }
 }
-
 /**
- * Single toolbar holding every playback control, so nothing is duplicated elsewhere on screen.
+ * Single toolbar holding every playback control.
  *
- * Layout: the seek bar with one time pair above it, then one row with rewind / play / forward and
- * the secondary actions. The same tree serves phone and TV; on TV the controls are larger and get
- * D-pad focus rings via [tvFocus].
+ * The controls are plain text buttons laid out edge to edge: each one takes an equal share of the
+ * available width (`weight(1f)`) and centres its label, so the bar scales from a phone in
+ * portrait to a TV without hard-coded sizes. Order is fixed: rewind, play/pause, forward, speed,
+ * audio, subtitles.
  */
 @Composable
 private fun PlayerBottomBar(
@@ -671,11 +701,11 @@ private fun PlayerBottomBar(
             .fillMaxWidth()
             .background(
                 Brush.verticalGradient(
-                    listOf(Color.Transparent, Color.Black.copy(alpha = 0.86f))
+                    listOf(Color.Transparent, Color.Black.copy(alpha = 0.88f))
                 )
             )
             .navigationBarsPadding()
-            .padding(horizontal = if (tv) 32.dp else 20.dp, vertical = 10.dp)
+            .padding(horizontal = if (tv) 24.dp else 14.dp, vertical = 8.dp)
     ) {
         // The slider owns the only copy of the elapsed position.
         Slider(
@@ -704,145 +734,117 @@ private fun PlayerBottomBar(
             )
         }
 
+        // Equal-width text buttons. Video keeps the six playback actions; audio swaps the seek
+        // pair for track navigation, since seeking 10 s inside a song is not useful.
         Row(
             Modifier
                 .fillMaxWidth()
-                .padding(top = 6.dp),
+                .padding(top = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            if (!videoMode) {
-                ControlButton(
-                    icon = Icons.Rounded.SkipPrevious,
-                    description = "上一首",
-                    size = if (tv) 56 else 44,
-                    onClick = onPrev
-                )
-            } else {
-                ControlButton(
-                    icon = Icons.Rounded.Replay10,
-                    description = "快退 10 秒",
-                    size = if (tv) 56 else 44,
-                    onClick = onRewind
-                )
-            }
-
-            ControlButton(
-                icon = if (state.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                description = if (state.playing) "暂停" else "播放",
-                size = if (tv) 72 else 60,
-                filled = true,
-                onClick = onToggle
-            )
-
-            if (!videoMode) {
-                ControlButton(
-                    icon = Icons.Rounded.SkipNext,
-                    description = "下一首",
-                    size = if (tv) 56 else 44,
-                    onClick = onNext
-                )
-            } else {
-                ControlButton(
-                    icon = Icons.Rounded.Forward10,
-                    description = "快进 10 秒",
-                    size = if (tv) 56 else 44,
-                    onClick = onForward
-                )
-            }
-
-            Spacer(Modifier.weight(1f))
-
-            // Secondary actions live here too, so the toolbar is the single place to look.
-            CompactAction("${formatSpeed(state.speed)}", onSpeed, Icons.Rounded.Speed)
             if (videoMode) {
-                CompactAction(
-                    label = if (state.audioTracks.isEmpty()) "音轨" else "${state.audioTracks.size} 音轨",
-                    onClick = onAudio,
-                    icon = Icons.Rounded.VolumeUp
+                BarTextButton("快退", Modifier.weight(1f), onRewind)
+                BarTextButton(
+                    if (state.playing) "暂停" else "播放",
+                    Modifier.weight(1f),
+                    onToggle,
+                    emphasised = true
                 )
-                CompactAction(
-                    label = subtitleLabel(state),
-                    onClick = onSubtitle,
-                    icon = Icons.Rounded.Subtitles
+                BarTextButton("快进", Modifier.weight(1f), onForward)
+                BarTextButton(
+                    formatSpeed(state.speed),
+                    Modifier.weight(1f),
+                    onSpeed,
+                    active = abs(state.speed - 1f) > 0.01f
+                )
+                BarTextButton(
+                    "音轨",
+                    Modifier.weight(1f),
+                    onAudio,
+                    active = state.audioTracks.isNotEmpty()
+                )
+                BarTextButton(
+                    "字幕",
+                    Modifier.weight(1f),
+                    onSubtitle,
+                    active = state.selectedSubtitleId > 0
                 )
             } else {
-                CompactAction("列表", onPlaylist, Icons.Rounded.MusicNote)
-                CompactAction("歌词", onLyrics, Icons.Rounded.Subtitles)
+                BarTextButton("上一首", Modifier.weight(1f), onPrev)
+                BarTextButton(
+                    if (state.playing) "暂停" else "播放",
+                    Modifier.weight(1f),
+                    onToggle,
+                    emphasised = true
+                )
+                BarTextButton("下一首", Modifier.weight(1f), onNext)
+                BarTextButton(
+                    formatSpeed(state.speed),
+                    Modifier.weight(1f),
+                    onSpeed,
+                    active = abs(state.speed - 1f) > 0.01f
+                )
+                BarTextButton("列表", Modifier.weight(1f), onPlaylist)
+                BarTextButton("歌词", Modifier.weight(1f), onLyrics, active = state.lyrics != null)
             }
         }
     }
 }
 
-private fun subtitleLabel(state: PlayerUiState): String {
-    if (state.selectedSubtitleId <= 0) return "字幕"
-    val track = state.subtitleTracks.firstOrNull { it.id == state.selectedSubtitleId }
-    return track?.name?.substringBefore(" · ") ?: "字幕"
-}
-
+/**
+ * One text button in the toolbar.
+ *
+ * [active] marks a control whose current value differs from the default (a non-1x speed, a chosen
+ * subtitle) so the state is visible at a glance. On TV the focused button gets a brighter fill.
+ */
 @Composable
-private fun ControlButton(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    description: String,
-    size: Int,
-    filled: Boolean = false,
-    onClick: () -> Unit
-) {
-    IconButton(
-        onClick = onClick,
-        modifier = Modifier
-            .size(size.dp)
-            .clip(CircleShape)
-            .background(
-                Color.White.copy(alpha = if (filled) 0.22f else 0.10f)
-            )
-            .tvFocus(CircleShape)
-    ) {
-        Icon(
-            icon,
-            contentDescription = description,
-            tint = Color.White,
-            modifier = Modifier.size((size * 0.5f).dp)
-        )
-    }
-}
-
-/** Icon + label action for the secondary controls on the right of the toolbar. */
-@Composable
-private fun CompactAction(
+private fun BarTextButton(
     label: String,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit,
-    icon: androidx.compose.ui.graphics.vector.ImageVector
+    emphasised: Boolean = false,
+    active: Boolean = false
 ) {
     val tv = LocalTvMode.current
     var focused by remember { mutableStateOf(false) }
-    Row(
-        Modifier
-            .padding(start = if (tv) 14.dp else 6.dp)
-            .clip(RoundedCornerShape(10.dp))
+    Box(
+        modifier
+            .padding(horizontal = 2.dp)
+            .clip(RoundedCornerShape(9.dp))
             .background(
-                if (focused) Color.White.copy(alpha = 0.26f) else Color.White.copy(alpha = 0.10f)
+                when {
+                    focused -> Color.White.copy(alpha = 0.30f)
+                    emphasised -> Color.White.copy(alpha = 0.18f)
+                    else -> Color.Transparent
+                }
             )
             .onFocusChanged { focused = it.isFocused }
-            .tvFocus(RoundedCornerShape(10.dp))
+            .tvFocus(RoundedCornerShape(9.dp))
             .clickable { onClick() }
-            .padding(
-                horizontal = if (tv) 14.dp else 10.dp,
-                vertical = if (tv) 10.dp else 7.dp
-            ),
-        verticalAlignment = Alignment.CenterVertically
+            .padding(vertical = if (tv) 14.dp else 10.dp),
+        contentAlignment = Alignment.Center
     ) {
-        Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
-        Spacer(Modifier.width(5.dp))
         Text(
             label,
-            color = Color.White,
-            style = MaterialTheme.typography.labelMedium,
+            color = if (active) MaterialTheme.colorScheme.primary else Color.White,
+            style = if (tv) {
+                MaterialTheme.typography.titleSmall
+            } else {
+                MaterialTheme.typography.labelLarge
+            },
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center
         )
     }
 }
-
+/**
+ * Compact list that pops up *above* the toolbar.
+ *
+ * A bottom sheet would stretch across the whole screen for what is usually three or four short
+ * options, so this is a narrow card sized to its content and capped in height. The scrim behind it
+ * dismisses on tap, and the rows are focusable so a TV remote can move through them.
+ */
 @Composable
 private fun ControlSheet(
     title: String,
@@ -850,33 +852,54 @@ private fun ControlSheet(
     onDismiss: () -> Unit,
     content: @Composable () -> Unit
 ) {
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        containerColor = Color(0xFF1C1B1B),
-        contentColor = Color.White
+    val tv = LocalTvMode.current
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.32f))
+            .clickable(
+                indication = null,
+                interactionSource = remember { MutableInteractionSource() }
+            ) { onDismiss() },
+        contentAlignment = Alignment.BottomCenter
     ) {
         Column(
             Modifier
+                .widthIn(max = if (tv) 460.dp else 300.dp)
                 .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(bottom = 20.dp)
+                .padding(horizontal = if (tv) 32.dp else 16.dp)
+                // Clear the toolbar: roughly its height plus the navigation bar.
+                .padding(bottom = if (tv) 116.dp else 100.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(Color(0xF21C1B1B))
+                // Swallow taps inside the card so they do not dismiss it.
+                .clickable(
+                    indication = null,
+                    interactionSource = remember { MutableInteractionSource() }
+                ) { }
+                .padding(vertical = 6.dp)
         ) {
             Text(
                 title,
-                modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp),
-                color = Color.White,
-                style = MaterialTheme.typography.titleMedium
+                modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp),
+                color = Color.White.copy(alpha = 0.72f),
+                style = MaterialTheme.typography.labelLarge
             )
             subtitle?.let {
                 Text(
                     it,
-                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp),
-                    color = Color.White.copy(alpha = 0.62f),
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 4.dp),
+                    color = Color.White.copy(alpha = 0.5f),
                     style = MaterialTheme.typography.bodySmall
                 )
             }
-            LazyColumn(contentPadding = PaddingValues(vertical = 6.dp)) {
-                item { content() }
+            Column(
+                Modifier
+                    .heightIn(max = if (tv) 360.dp else 260.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                content()
             }
         }
     }
@@ -890,21 +913,27 @@ private fun SheetRow(
     onClick: () -> Unit,
     leadingIcon: androidx.compose.ui.graphics.vector.ImageVector? = null
 ) {
+    val tv = LocalTvMode.current
     var focused by remember { mutableStateOf(false) }
     Row(
         Modifier
             .fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 1.dp)
+            .clip(RoundedCornerShape(10.dp))
             .focusable()
             .onFocusChanged { focused = it.isFocused }
+            .tvFocus(RoundedCornerShape(10.dp))
             .clickable { onClick() }
             .background(
                 when {
-                    focused -> Color.White.copy(alpha = 0.16f)
-                    selected -> MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                    // On TV the focus highlight is the primary affordance, so it must be stronger
+                    // than the "currently selected" tint.
+                    focused -> Color.White.copy(alpha = if (tv) 0.28f else 0.16f)
+                    selected -> MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
                     else -> Color.Transparent
                 }
             )
-            .padding(horizontal = 24.dp, vertical = 14.dp),
+            .padding(horizontal = 14.dp, vertical = if (tv) 16.dp else 13.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         leadingIcon?.let {
@@ -914,13 +943,21 @@ private fun SheetRow(
         Text(
             label,
             modifier = Modifier.weight(1f),
-            color = Color.White,
+            color = if (selected) MaterialTheme.colorScheme.primary else Color.White,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
-            style = MaterialTheme.typography.bodyLarge
+            style = if (tv) {
+                MaterialTheme.typography.titleSmall
+            } else {
+                MaterialTheme.typography.bodyLarge
+            }
         )
         if (selected) {
-            Text("✓", color = MaterialTheme.colorScheme.primary)
+            Text(
+                "✓",
+                color = MaterialTheme.colorScheme.primary,
+                style = MaterialTheme.typography.titleSmall
+            )
         }
     }
 }
@@ -952,5 +989,56 @@ internal fun formatMs(ms: Long): String {
         String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
     } else {
         String.format(Locale.US, "%02d:%02d", minutes, seconds)
+    }
+}
+/**
+ * Test-only entry point for the toolbar. Kept next to the real composable so the tests exercise
+ * the shipped layout instead of a copy.
+ */
+@Composable
+internal fun PlayerBottomBarForTest(
+    audioTracks: List<TrackOption>,
+    subtitleTracks: List<TrackOption>,
+    onSpeed: () -> Unit = {}
+) {
+    val state = PlayerUiState(
+        loading = false,
+        title = "测试",
+        isVideo = true,
+        playing = false,
+        durationMs = 600_000L,
+        positionMs = 120_000L,
+        audioTracks = audioTracks,
+        subtitleTracks = subtitleTracks,
+        selectedAudioId = audioTracks.firstOrNull()?.id ?: -1,
+        selectedSubtitleId = -1
+    )
+    PlayerBottomBar(
+        state = state,
+        videoMode = true,
+        sliderPosition = null,
+        onSliderPosition = {},
+        onSeekFinished = {},
+        onToggle = {},
+        onRewind = {},
+        onForward = {},
+        onSpeed = onSpeed,
+        onAudio = {},
+        onSubtitle = {},
+        onPlaylist = {},
+        onLyrics = {},
+        onPrev = {},
+        onNext = {},
+        modifier = Modifier
+    )
+}
+
+/** Test-only entry point for the popup list, mirroring how the player builds it. */
+@Composable
+internal fun PlayerSheetForTest(title: String, rows: List<Pair<String, Boolean>>) {
+    ControlSheet(title = title, onDismiss = {}) {
+        rows.forEach { (label, selected) ->
+            SheetRow(label = label, selected = selected, onClick = {})
+        }
     }
 }
